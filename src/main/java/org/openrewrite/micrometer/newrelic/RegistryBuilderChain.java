@@ -1,0 +1,166 @@
+/*
+ * Copyright 2026 the original author or authors.
+ * <p>
+ * Licensed under the Moderne Source Available License (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * <p>
+ * https://docs.moderne.io/licensing/moderne-source-available-license
+ * <p>
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.openrewrite.micrometer.newrelic;
+
+import org.jspecify.annotations.Nullable;
+import org.openrewrite.Cursor;
+import org.openrewrite.java.tree.*;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import static org.openrewrite.micrometer.newrelic.NewRelicTypes.*;
+
+/**
+ * A {@code NewRelicRegistry.builder(config)...build()} chain, or {@code new NewRelicRegistryBuilder(config)...build()},
+ * read from its {@code build()} call.
+ */
+final class RegistryBuilderChain {
+
+    final J.MethodInvocation build;
+
+    /**
+     * The configuration passed to the builder, or {@code null} when the chain can't be migrated.
+     */
+    final @Nullable Expression config;
+
+    /**
+     * Each common attribute as a key and a value, in the order {@code put} added them.
+     */
+    final List<Expression[]> commonAttributes;
+
+    /**
+     * Why the chain can't be migrated, or {@code null} when it can.
+     */
+    final @Nullable String unsupportedReason;
+
+    private RegistryBuilderChain(J.MethodInvocation build, @Nullable Expression config,
+                                 List<Expression[]> commonAttributes, @Nullable String unsupportedReason) {
+        this.build = build;
+        this.config = config;
+        this.commonAttributes = commonAttributes;
+        this.unsupportedReason = unsupportedReason;
+    }
+
+    boolean isSupported() {
+        return unsupportedReason == null;
+    }
+
+    /**
+     * Read the chain ending in {@code build}, or return {@code null} when it isn't the {@code build()} of New Relic's
+     * registry builder.
+     */
+    static @Nullable RegistryBuilderChain of(J.MethodInvocation build) {
+        if (!"build".equals(build.getSimpleName()) || build.getMethodType() == null ||
+            !isRegistryBuilder(build.getMethodType().getDeclaringType())) {
+            return null;
+        }
+        Expression attributes = null;
+        Expression select = unwrap(build.getSelect());
+        while (select instanceof J.MethodInvocation &&
+               ((J.MethodInvocation) select).getMethodType() != null &&
+               isRegistryBuilder(((J.MethodInvocation) select).getMethodType().getDeclaringType()) &&
+               !"builder".equals(((J.MethodInvocation) select).getSimpleName())) {
+            J.MethodInvocation call = (J.MethodInvocation) select;
+            if ("commonAttributes".equals(call.getSimpleName())) {
+                if (attributes != null) {
+                    return unsupported(build, "`commonAttributes(..)` is called more than once");
+                }
+                attributes = call.getArguments().get(0);
+            } else {
+                return unsupported(build, "`" + call.getSimpleName() + "(..)` has no counterpart on Micrometer's OTLP registry");
+            }
+            select = unwrap(call.getSelect());
+        }
+
+        Expression config;
+        if (select instanceof J.MethodInvocation && "builder".equals(((J.MethodInvocation) select).getSimpleName()) &&
+            ((J.MethodInvocation) select).getMethodType() != null &&
+            isRegistry(((J.MethodInvocation) select).getMethodType().getDeclaringType())) {
+            config = ((J.MethodInvocation) select).getArguments().get(0);
+        } else if (select instanceof J.NewClass && ((J.NewClass) select).getBody() == null &&
+                   isRegistryBuilder(((J.NewClass) select).getType())) {
+            config = ((J.NewClass) select).getArguments().get(0);
+        } else {
+            return unsupported(build, "the registry builder is created somewhere else than in this chain");
+        }
+
+        List<Expression[]> pairs = new ArrayList<>();
+        if (attributes != null) {
+            Expression e = unwrap(attributes);
+            while (e instanceof J.MethodInvocation && "put".equals(((J.MethodInvocation) e).getSimpleName()) &&
+                   ((J.MethodInvocation) e).getMethodType() != null &&
+                   TypeUtils.isOfClassType(((J.MethodInvocation) e).getMethodType().getDeclaringType(), ATTRIBUTES) &&
+                   ((J.MethodInvocation) e).getArguments().size() == 2) {
+                J.MethodInvocation put = (J.MethodInvocation) e;
+                pairs.add(0, new Expression[]{put.getArguments().get(0), put.getArguments().get(1)});
+                e = unwrap(put.getSelect());
+            }
+            if (!(e instanceof J.NewClass) || ((J.NewClass) e).getBody() != null ||
+                !TypeUtils.isOfClassType(((J.NewClass) e).getType(), ATTRIBUTES) ||
+                !isNoArguments((J.NewClass) e)) {
+                return unsupported(build, "the common attributes aren't an inline `new Attributes().put(..)` chain");
+            }
+        }
+        return new RegistryBuilderChain(build, config, pairs, null);
+    }
+
+    /**
+     * Where the chain has common attributes, the statement that assigns the registry to a variable, after which they
+     * are added as common tags. {@code null} when the chain has no common attributes, or isn't assigned that way.
+     *
+     * @param cursor the cursor of the {@code build()} call
+     */
+    static @Nullable Statement assigningStatement(Cursor cursor) {
+        Cursor parent = cursor.getParentTreeCursor();
+        while (parent.getValue() instanceof J.Parentheses) {
+            parent = parent.getParentTreeCursor();
+        }
+        Object value = parent.getValue();
+        if (value instanceof J.VariableDeclarations.NamedVariable) {
+            Cursor declarations = parent.getParentTreeCursor();
+            if (declarations.getValue() instanceof J.VariableDeclarations &&
+                ((J.VariableDeclarations) declarations.getValue()).getVariables().size() == 1 &&
+                declarations.getParentTreeCursor().getValue() instanceof J.Block) {
+                return declarations.getValue();
+            }
+        } else if (value instanceof J.Assignment && parent.getParentTreeCursor().getValue() instanceof J.Block) {
+            return (J.Assignment) value;
+        }
+        return null;
+    }
+
+    private static boolean isNoArguments(J.NewClass newClass) {
+        return newClass.getArguments().isEmpty() ||
+               newClass.getArguments().size() == 1 && newClass.getArguments().get(0) instanceof J.Empty;
+    }
+
+    private static RegistryBuilderChain unsupported(J.MethodInvocation build, String reason) {
+        return new RegistryBuilderChain(build, null, Collections.emptyList(), reason);
+    }
+
+    static @Nullable Expression unwrap(@Nullable Expression e) {
+        while (e instanceof J.Parentheses) {
+            Object tree = ((J.Parentheses<?>) e).getTree();
+            if (!(tree instanceof Expression)) {
+                break;
+            }
+            e = (Expression) tree;
+        }
+        return e;
+    }
+}
