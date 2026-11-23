@@ -25,14 +25,22 @@ import org.openrewrite.gradle.marker.GradleDependencyConfiguration;
 import org.openrewrite.gradle.marker.GradlePluginDescriptor;
 import org.openrewrite.gradle.marker.GradleProject;
 import org.openrewrite.java.tree.JavaSourceFile;
+import org.openrewrite.maven.ChangeManagedDependencyGroupIdAndArtifactId;
+import org.openrewrite.maven.MavenIsoVisitor;
+import org.openrewrite.maven.RemoveManagedDependency;
+import org.openrewrite.maven.RemoveProperty;
 import org.openrewrite.maven.tree.*;
 import org.openrewrite.properties.PropertiesParser;
 import org.openrewrite.properties.tree.Properties;
 import org.openrewrite.semver.LatestRelease;
+import org.openrewrite.xml.RemoveContentVisitor;
+import org.openrewrite.xml.tree.Content;
 import org.openrewrite.xml.tree.Xml;
 
 import java.nio.file.Path;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
@@ -68,7 +76,8 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                          "A project on Micrometer older than 1.11, whose `OtlpConfig` can't send New Relic's `api-key` header, " +
                          "gets Micrometer " + MICROMETER_VERSION + " through the `micrometer.version` property Spring Boot's dependency management reads, " +
                          "or through its own `micrometer-core` declaration. " +
-                         "A repository whose code doesn't use the registry has the dependency removed, since nothing reports through it. " +
+                         "A repository whose code doesn't use the registry has the dependency removed, since nothing reports through it, " +
+                         "and keeps a managed version, which a parent or BOM may publish for other repositories. " +
                          "A repository with a use `MigrateNewRelicRegistryCode` can't migrate is left as it is.";
 
     @Override
@@ -82,6 +91,23 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
         final Set<Path> gradlePropertiesFiles = new HashSet<>();
         final Set<Path> settingsDirectories = new HashSet<>();
         final Set<Path> gradleBuildsToRaise = new LinkedHashSet<>();
+
+        /**
+         * How often each Maven property is referenced in the repository's poms, and how often as the version of a
+         * New Relic registry dependency or managed dependency. A property referenced only by the ones the migration
+         * changes or removes is unused once it is done.
+         */
+        final Map<String, Integer> propertyReferences = new HashMap<>();
+        final Map<String, Integer> newRelicVersionReferences = new HashMap<>();
+        final Map<String, Integer> newRelicManagedVersionReferences = new HashMap<>();
+
+        boolean isUnusedAfterMigration(String property) {
+            int references = newRelicVersionReferences.getOrDefault(property, 0);
+            if (usesNewRelic) {
+                references += newRelicManagedVersionReferences.getOrDefault(property, 0);
+            }
+            return references > 0 && references == propertyReferences.getOrDefault(property, 0);
+        }
 
         /**
          * The directories of the Gradle builds whose {@code gradle.properties} gets the newer Micrometer version.
@@ -126,6 +152,9 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                         acc.unsupported = unsupported.found;
                     }
                 }
+                if (tree instanceof Xml.Document && sourceFile.getMarkers().findFirst(MavenResolutionResult.class).isPresent()) {
+                    countPropertyReferences((Xml.Document) tree, acc);
+                }
                 Optional<GradleProject> gradle = sourceFile.getMarkers().findFirst(GradleProject.class);
                 if (gradle.isPresent() && tree instanceof JavaSourceFile && IsBuildGradle.matches(path) && declaresNewRelic(gradle.get()) &&
                     needsNewerMicrometer(micrometerVersion(gradle.get())) && !declaresMicrometerCore(gradle.get()) &&
@@ -160,7 +189,8 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 if (gradle.isPresent() && sourceFile instanceof JavaSourceFile && IsBuildGradle.matches(sourceFile.getSourcePath())) {
                     return visitGradleBuild(sourceFile, gradle.get(), ctx);
                 }
-                if (sourceFile instanceof Properties.File &&
+                if (acc.usesNewRelic && sourceFile instanceof Properties.File &&
+                    "gradle.properties".equals(sourceFile.getSourcePath().getFileName().toString()) &&
                     acc.gradlePropertiesDirectoriesToRaise().contains(parent(sourceFile.getSourcePath()))) {
                     return org.openrewrite.properties.AddProperty.builder()
                             .property(MICROMETER_VERSION_PROPERTY).value(MICROMETER_VERSION).build()
@@ -175,31 +205,48 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 if (!declares && !manages) {
                     return pom;
                 }
-                if (!acc.usesNewRelic) {
-                    Tree t = new org.openrewrite.maven.RemoveDependency(GROUP_ID, ARTIFACT_ID, null).getVisitor().visitNonNull(pom, ctx);
-                    if (manages) {
-                        t = new org.openrewrite.maven.ChangeManagedDependencyGroupIdAndArtifactId(GROUP_ID, ARTIFACT_ID,
-                                MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, otlpVersion(micrometerVersion(result)))
-                                .getVisitor().visitNonNull(t, ctx);
-                    }
-                    return t;
-                }
-
-                String micrometer = micrometerVersion(result);
                 Tree t = pom;
-                if (needsNewerMicrometer(micrometer)) {
-                    if (result.getPom().getProperties().containsKey(MICROMETER_VERSION_PROPERTY)) {
-                        t = new org.openrewrite.maven.AddProperty(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION, false, false)
-                                .getVisitor().visitNonNull(t, ctx);
-                    } else if (declaresMicrometerCore(result.getPom().getRequested())) {
-                        t = new org.openrewrite.maven.ChangeDependencyGroupIdAndArtifactId(MICROMETER_GROUP_ID, "micrometer-core",
-                                null, null, MICROMETER_VERSION, null)
-                                .getVisitor().visitNonNull(t, ctx);
+                if (!acc.usesNewRelic) {
+                    // A managed version stays, since a parent or BOM manages it for other repositories too
+                    t = new RemoveNewRelicDependency().visitNonNull(t, ctx);
+                } else {
+                    String micrometer = micrometerVersion(result);
+                    boolean otlpManaged = managesOtlp(result);
+                    if (needsNewerMicrometer(micrometer)) {
+                        if (result.getPom().getProperties().containsKey(MICROMETER_VERSION_PROPERTY)) {
+                            t = new org.openrewrite.maven.AddProperty(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION, false, false)
+                                    .getVisitor().visitNonNull(t, ctx);
+                            // Spring Boot 2.2 and later import micrometer-bom in the version of that property,
+                            // and every micrometer-bom since 1.9 manages the OTLP registry
+                            otlpManaged = importsMicrometerBom(result);
+                        } else if (declaresMicrometerCore(result.getPom().getRequested())) {
+                            t = new org.openrewrite.maven.ChangeDependencyGroupIdAndArtifactId(MICROMETER_GROUP_ID, "micrometer-core",
+                                    null, null, MICROMETER_VERSION, null)
+                                    .getVisitor().visitNonNull(t, ctx);
+                        }
+                    }
+                    // The versions are set here rather than by ChangeDependencyGroupIdAndArtifactId, which decides
+                    // whether the OTLP registry is managed from a model that a failed re-resolution leaves stale,
+                    // and which writes the new version into a property named for the New Relic registry
+                    t = new NewRelicVersion(otlpManaged ? null : otlpVersion(micrometer)).visitNonNull(t, ctx);
+                    t = new org.openrewrite.maven.ChangeDependencyGroupIdAndArtifactId(GROUP_ID, ARTIFACT_ID,
+                            MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, null, null, false, false)
+                            .getVisitor().visitNonNull(t, ctx);
+                    if (manages) {
+                        t = otlpManaged ?
+                                new RemoveManagedDependency(GROUP_ID, ARTIFACT_ID, null).getVisitor().visitNonNull(t, ctx) :
+                                new ChangeManagedDependencyGroupIdAndArtifactId(GROUP_ID, ARTIFACT_ID, MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, null)
+                                        .getVisitor().visitNonNull(t, ctx);
                     }
                 }
-                return new org.openrewrite.maven.ChangeDependencyGroupIdAndArtifactId(GROUP_ID, ARTIFACT_ID,
-                        MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, otlpVersion(micrometer), null, false, true)
-                        .getVisitor().visitNonNull(t, ctx);
+                Set<String> properties = new HashSet<>(acc.newRelicVersionReferences.keySet());
+                properties.addAll(acc.newRelicManagedVersionReferences.keySet());
+                for (String property : properties) {
+                    if (acc.isUnusedAfterMigration(property)) {
+                        t = new RemoveProperty(property).getVisitor().visitNonNull(t, ctx);
+                    }
+                }
+                return t;
             }
 
             private Tree visitGradleBuild(SourceFile build, GradleProject project, ExecutionContext ctx) {
@@ -300,6 +347,115 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
             }
         }
         return false;
+    }
+
+    private static final Pattern PROPERTY_REFERENCE = Pattern.compile("\\$\\{([^}]+)}");
+
+    private static void countPropertyReferences(Xml.Document pom, Accumulator acc) {
+        Matcher matcher = PROPERTY_REFERENCE.matcher(pom.printAll());
+        while (matcher.find()) {
+            acc.propertyReferences.merge(matcher.group(1), 1, Integer::sum);
+        }
+        new MavenIsoVisitor<Accumulator>() {
+            @Override
+            public Xml.Tag visitTag(Xml.Tag tag, Accumulator a) {
+                boolean dependency = isDependencyTag(GROUP_ID, ARTIFACT_ID);
+                if (dependency || isManagedDependencyTag(GROUP_ID, ARTIFACT_ID)) {
+                    Map<String, Integer> references = dependency ? a.newRelicVersionReferences : a.newRelicManagedVersionReferences;
+                    tag.getChildValue("version")
+                            .map(String::trim)
+                            .filter(version -> version.startsWith("${") && version.endsWith("}"))
+                            .ifPresent(version -> references.merge(version.substring(2, version.length() - 1), 1, Integer::sum));
+                    return tag;
+                }
+                return super.visitTag(tag, a);
+            }
+        }.visit(pom, acc);
+    }
+
+    private static boolean managesOtlp(MavenResolutionResult result) {
+        for (ResolvedManagedDependency managed : result.getPom().getDependencyManagement()) {
+            if (MICROMETER_GROUP_ID.equals(managed.getGroupId()) && OTLP_ARTIFACT_ID.equals(managed.getArtifactId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether the project's Micrometer version comes from an import of {@code micrometer-bom}.
+     */
+    private static boolean importsMicrometerBom(MavenResolutionResult result) {
+        for (ResolvedManagedDependency managed : result.getPom().getDependencyManagement()) {
+            if (MICROMETER_GROUP_ID.equals(managed.getGroupId()) && "micrometer-core".equals(managed.getArtifactId())) {
+                ResolvedGroupArtifactVersion bom = managed.getBomGav();
+                return bom != null && MICROMETER_GROUP_ID.equals(bom.getGroupId()) && "micrometer-bom".equals(bom.getArtifactId());
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Removes the New Relic registry dependency. Unlike {@code RemoveDependency}, it keeps the comment before the
+     * dependency unless that comment is about New Relic, since it is as often something commented out above it.
+     */
+    private static class RemoveNewRelicDependency extends MavenIsoVisitor<ExecutionContext> {
+        @Override
+        public Xml.Tag visitTag(Xml.Tag tag, ExecutionContext ctx) {
+            if (isDependencyTag(GROUP_ID, ARTIFACT_ID)) {
+                Xml.Comment comment = newRelicCommentBefore(tag);
+                if (comment != null) {
+                    doAfterVisit(new RemoveContentVisitor<>(comment, false, false));
+                }
+                doAfterVisit(new RemoveContentVisitor<>(tag, true, false));
+                maybeUpdateModel();
+                return tag;
+            }
+            return super.visitTag(tag, ctx);
+        }
+
+        private Xml.@Nullable Comment newRelicCommentBefore(Xml.Tag tag) {
+            Object parent = getCursor().getParentOrThrow().getValue();
+            if (parent instanceof Xml.Tag) {
+                List<? extends Content> content = ((Xml.Tag) parent).getContent();
+                int index = content == null ? -1 : content.indexOf(tag);
+                if (index > 0 && content.get(index - 1) instanceof Xml.Comment) {
+                    Xml.Comment comment = (Xml.Comment) content.get(index - 1);
+                    if (comment.getText().toLowerCase(Locale.ROOT).contains("relic")) {
+                        return comment;
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Gives each New Relic registry dependency the OTLP registry's version, or takes the version off where a BOM
+     * manages the OTLP registry.
+     */
+    private static class NewRelicVersion extends MavenIsoVisitor<ExecutionContext> {
+        private final @Nullable String version;
+
+        NewRelicVersion(@Nullable String version) {
+            this.version = version;
+        }
+
+        @Override
+        public Xml.Tag visitTag(Xml.Tag tag, ExecutionContext ctx) {
+            if (!isDependencyTag(GROUP_ID, ARTIFACT_ID) && !isManagedDependencyTag(GROUP_ID, ARTIFACT_ID)) {
+                return super.visitTag(tag, ctx);
+            }
+            Optional<Xml.Tag> versionTag = tag.getChild("version");
+            if (!versionTag.isPresent()) {
+                return tag;
+            }
+            if (version == null) {
+                return (Xml.Tag) new RemoveContentVisitor<ExecutionContext>(versionTag.get(), false, true)
+                        .visitNonNull(tag, ctx, getCursor().getParentOrThrow());
+            }
+            return tag.withChildValue("version", version);
+        }
     }
 
     private static boolean declaresMicrometerCore(Pom pom) {

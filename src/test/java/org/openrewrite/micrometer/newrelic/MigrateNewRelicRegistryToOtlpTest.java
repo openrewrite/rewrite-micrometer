@@ -112,9 +112,6 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
                     <groupId>com.example</groupId>
                     <artifactId>app</artifactId>
                     <version>1.0.0</version>
-                    <properties>
-                        <micrometer-registry-new-relic.version>0.10.0</micrometer-registry-new-relic.version>
-                    </properties>
                     <dependencies>
                         <dependency>
                             <groupId>org.springframework.boot</groupId>
@@ -195,6 +192,168 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
     }
 
     @Test
+    void springBoot2VersionPropertyOfTheNewRelicRegistryIsRemoved() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.4.1</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <java.version>1.8</java.version>
+                        <micrometer-registry-new-relic.version>0.8.0</micrometer-registry-new-relic.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>${micrometer-registry-new-relic.version}</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """,
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.4.1</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <java.version>1.8</java.version>
+                        <micrometer.version>1.12.13</micrometer.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void springBoot21ManagesNoOtlpRegistry() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.1.4.RELEASE</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.4.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """,
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.1.4.RELEASE</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <micrometer.version>1.12.13</micrometer.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                            <version>1.12.13</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void managedVersionInARepositoryThatDoesNotUseTheRegistryStays() {
+        rewriteRun(
+          mavenProject("parent",
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>parent</artifactId>
+                    <version>1.0.0</version>
+                    <packaging>pom</packaging>
+                    <properties>
+                        <new-relic.version>0.10.0</new-relic.version>
+                    </properties>
+                    <dependencyManagement>
+                        <dependencies>
+                            <dependency>
+                                <groupId>com.newrelic.telemetry</groupId>
+                                <artifactId>micrometer-registry-new-relic</artifactId>
+                                <version>${new-relic.version}</version>
+                            </dependency>
+                        </dependencies>
+                    </dependencyManagement>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
     void unusedDependencyIsRemoved() {
         rewriteRun(
           mavenProject("app",
@@ -206,11 +365,32 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
                     <groupId>com.example</groupId>
                     <artifactId>app</artifactId>
                     <version>1.0.0</version>
+                    <properties>
+                        <micrometer-registry-new-relic.version>0.10.0</micrometer-registry-new-relic.version>
+                    </properties>
                     <dependencies>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                            <version>1.14.5</version>
+                        </dependency>
+                <!--
+                        <dependency>
+                            <groupId>io.zipkin.reporter2</groupId>
+                            <artifactId>zipkin-reporter-brave</artifactId>
+                        </dependency>
+                -->
                         <dependency>
                             <groupId>com.newrelic.telemetry</groupId>
                             <artifactId>micrometer-registry-new-relic</artifactId>
-                            <version>0.10.0</version>
+                            <version>${micrometer-registry-new-relic.version}</version>
+                        </dependency>
+                        <!-- New Relic -->
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>${micrometer-registry-new-relic.version}</version>
+                            <scope>test</scope>
                         </dependency>
                     </dependencies>
                 </project>
@@ -221,6 +401,19 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
                     <groupId>com.example</groupId>
                     <artifactId>app</artifactId>
                     <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                            <version>1.14.5</version>
+                        </dependency>
+                <!--
+                        <dependency>
+                            <groupId>io.zipkin.reporter2</groupId>
+                            <artifactId>zipkin-reporter-brave</artifactId>
+                        </dependency>
+                -->
+                    </dependencies>
                 </project>
                 """
             )
@@ -384,6 +577,10 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
               null,
               "micrometer.version=1.12.13",
               spec -> spec.path("gradle.properties")
+            ),
+            properties(
+              "spring.application.name=app",
+              spec -> spec.path("application.properties")
             )
           )
         );
