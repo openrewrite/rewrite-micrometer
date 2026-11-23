@@ -585,4 +585,59 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
           )
         );
     }
+
+    @Test
+    void springBoot3GradleBuildLeavesTheVersionToDependencyManagement() {
+        rewriteRun(
+          spec -> spec.beforeRecipe(withToolingApi()),
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=groovy
+            buildGradle(
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:3.3.5'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'com.newrelic.telemetry:micrometer-registry-new-relic:0.10.0'
+                }
+                """,
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:3.3.5'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'io.micrometer:micrometer-registry-otlp'
+                }
+                """
+            )
+          )
+        );
+    }
 }

@@ -268,7 +268,13 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 }
                 org.openrewrite.gradle.ChangeDependency change = new org.openrewrite.gradle.ChangeDependency(
                         GROUP_ID, ARTIFACT_ID, MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, otlpVersion(micrometer), null, false, true);
-                return change.getVisitor(change.getInitialValue(ctx)).visitNonNull(t, ctx);
+                Tree changed = change.getVisitor(change.getInitialValue(ctx)).visitNonNull(t, ctx);
+                if (changed == t) {
+                    return changed;
+                }
+                // Leave the version to Spring's dependency management or a platform where it manages the same one
+                return new org.openrewrite.gradle.RemoveRedundantDependencyVersions(MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, null)
+                        .getVisitor().visitNonNull(changed, ctx);
             }
         };
     }
