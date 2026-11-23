@@ -545,4 +545,333 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
           )
         );
     }
+
+    @Test
+    void commonAttributesOfAFieldInitializerAreMarked() {
+        rewriteRun(
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.Attributes;
+              import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class Metrics {
+                  private final NewRelicRegistry registry = NewRelicRegistry.builder(config())
+                          .commonAttributes(new Attributes().put("app", "shop"))
+                          .build();
+
+                  static NewRelicRegistryConfig config() {
+                      return null;
+                  }
+              }
+              """,
+            """
+              import com.newrelic.telemetry.Attributes;
+              import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class Metrics {
+                  private final NewRelicRegistry registry = /*~~(Not migrated to the OTLP registry: the common attributes are only migrated where a statement in a block of code assigns the registry to a variable)~~>*/NewRelicRegistry.builder(config())
+                          .commonAttributes(new Attributes().put("app", "shop"))
+                          .build();
+
+                  static NewRelicRegistryConfig config() {
+                      return null;
+                  }
+              }
+              """
+          )
+        );
+    }
+
+    @Test
+    void configurationAsLambdaOrMethodReferenceIsMarked() {
+        rewriteRun(
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              import java.util.Map;
+
+              class FromMap {
+                  NewRelicRegistryConfig config(Map<String, String> properties) {
+                      return properties::get;
+                  }
+              }
+              """,
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              import java.util.Map;
+
+              class FromMap {
+                  NewRelicRegistryConfig config(Map<String, String> properties) {
+                      return /*~~(Not migrated to the OTLP registry: a method reference implements `NewRelicRegistryConfig`)~~>*/properties::get;
+                  }
+              }
+              """
+          ),
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class FromEnvironment {
+                  NewRelicRegistryConfig config() {
+                      return key -> System.getenv(key.replace('.', '_').toUpperCase());
+                  }
+              }
+              """,
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class FromEnvironment {
+                  NewRelicRegistryConfig config() {
+                      return /*~~(Not migrated to the OTLP registry: a lambda implements `NewRelicRegistryConfig`)~~>*/key -> System.getenv(key.replace('.', '_').toUpperCase());
+                  }
+              }
+              """
+          )
+        );
+    }
+
+    @Test
+    void configurationInheritingGetReadsNewRelicProperties() {
+        rewriteRun(
+          //language=java
+          java(
+            """
+              import java.util.Properties;
+
+              class PropertiesBase {
+                  private final Properties properties = new Properties();
+
+                  public String get(String key) {
+                      return properties.getProperty(key);
+                  }
+              }
+              """
+          ),
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class NewRelicConfig extends PropertiesBase implements NewRelicRegistryConfig {
+                  @Override
+                  public String serviceName() {
+                      return "shop";
+                  }
+              }
+              """,
+            """
+              import io.micrometer.registry.otlp.AggregationTemporality;
+              import io.micrometer.registry.otlp.OtlpConfig;
+
+              import java.util.Collections;
+              import java.util.HashMap;
+              import java.util.Map;
+
+              class NewRelicConfig extends PropertiesBase implements OtlpConfig {
+                  public String serviceName() {
+                      return "shop";
+                  }
+
+                  @Override
+                  public String prefix() {
+                      return "newrelic";
+                  }
+
+                  @Override
+                  public String url() {
+                      // New Relic's OTLP endpoint in the region of the configured Metric API URI
+                      String metricApiUri = get(prefix() + ".uri");
+                      if (metricApiUri != null && metricApiUri.contains("metric-api.eu.")) {
+                          return "https://otlp.eu01.nr-data.net:4318/v1/metrics";
+                      }
+                      if (metricApiUri != null && metricApiUri.contains("gov-metric-api.")) {
+                          return "https://gov-otlp.nr-data.net:4318/v1/metrics";
+                      }
+                      return "https://otlp.nr-data.net:4318/v1/metrics";
+                  }
+
+                  @Override
+                  public Map<String, String> headers() {
+                      // New Relic's OTLP endpoint takes a license key, not an Insert API key
+                      return Collections.singletonMap("api-key", get(prefix() + ".apiKey"));
+                  }
+
+                  @Override
+                  public AggregationTemporality aggregationTemporality() {
+                      return AggregationTemporality.DELTA;
+                  }
+
+                  @Override
+                  public Map<String, String> resourceAttributes() {
+                      Map<String, String> attributes = new HashMap<>(OtlpConfig.super.resourceAttributes());
+                      attributes.put("instrumentation.provider", "micrometer");
+                      attributes.put("service.name", serviceName());
+                      return attributes;
+                  }
+              }
+              """
+          )
+        );
+    }
+
+    @Test
+    void configurationInheritingUriIsMarked() {
+        rewriteRun(
+          //language=java
+          java(
+            """
+              class EuropeanEndpoint {
+                  public String uri() {
+                      return "https://metric-api.eu.newrelic.com/metric/v1";
+                  }
+              }
+              """
+          ),
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class NewRelicConfig extends EuropeanEndpoint implements NewRelicRegistryConfig {
+                  @Override
+                  public String get(String key) {
+                      return null;
+                  }
+              }
+              """,
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              /*~~(Not migrated to the OTLP registry: the configuration inherits `uri()` from `EuropeanEndpoint`)~~>*/class NewRelicConfig extends EuropeanEndpoint implements NewRelicRegistryConfig {
+                  @Override
+                  public String get(String key) {
+                      return null;
+                  }
+              }
+              """
+          )
+        );
+    }
+
+    @Test
+    void licenseKeyFlagThatIsCalledStays() {
+        rewriteRun(
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              class LicenseKeyConfig implements NewRelicRegistryConfig {
+                  @Override
+                  public String get(String key) {
+                      return null;
+                  }
+
+                  @Override
+                  public String apiKey() {
+                      return System.getenv("NEW_RELIC_LICENSE_KEY");
+                  }
+
+                  @Override
+                  public boolean useLicenseKey() {
+                      return true;
+                  }
+              }
+              """,
+            """
+              import io.micrometer.registry.otlp.AggregationTemporality;
+              import io.micrometer.registry.otlp.OtlpConfig;
+
+              import java.util.Collections;
+              import java.util.HashMap;
+              import java.util.Map;
+
+              class LicenseKeyConfig implements OtlpConfig {
+                  @Override
+                  public String get(String key) {
+                      return null;
+                  }
+
+                  public String apiKey() {
+                      return System.getenv("NEW_RELIC_LICENSE_KEY");
+                  }
+
+                  public boolean useLicenseKey() {
+                      return true;
+                  }
+
+                  @Override
+                  public String url() {
+                      return "https://otlp.nr-data.net:4318/v1/metrics";
+                  }
+
+                  @Override
+                  public Map<String, String> headers() {
+                      return Collections.singletonMap("api-key", apiKey());
+                  }
+
+                  @Override
+                  public AggregationTemporality aggregationTemporality() {
+                      return AggregationTemporality.DELTA;
+                  }
+
+                  @Override
+                  public Map<String, String> resourceAttributes() {
+                      Map<String, String> attributes = new HashMap<>(OtlpConfig.super.resourceAttributes());
+                      attributes.put("instrumentation.provider", "micrometer");
+                      return attributes;
+                  }
+              }
+              """
+          ),
+          //language=java
+          java(
+            """
+              class Startup {
+                  String keyKind(LicenseKeyConfig config) {
+                      return config.useLicenseKey() ? "license key" : "Insert API key";
+                  }
+              }
+              """
+          )
+        );
+    }
+
+    @Test
+    void registryUsedAsStepMeterRegistryIsMarked() {
+        rewriteRun(
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+              import io.micrometer.core.instrument.step.StepMeterRegistry;
+
+              class Metrics {
+                  StepMeterRegistry registry(NewRelicRegistryConfig config) {
+                      return NewRelicRegistry.builder(config).build();
+                  }
+              }
+              """,
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+              import io.micrometer.core.instrument.step.StepMeterRegistry;
+
+              class Metrics {
+                  /*~~(Not migrated to the OTLP registry: the registry is used as a `StepMeterRegistry`, which `OtlpMeterRegistry` isn't)~~>*/StepMeterRegistry registry(NewRelicRegistryConfig config) {
+                      return NewRelicRegistry.builder(config).build();
+                  }
+              }
+              """
+          )
+        );
+    }
 }

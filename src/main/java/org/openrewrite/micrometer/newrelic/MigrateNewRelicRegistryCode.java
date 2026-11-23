@@ -48,7 +48,9 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
                          "Methods `OtlpConfig` lacks, such as `apiKey()`, stay without `@Override`. Both the package of 0.6.0 and later " +
                          "(`com.newrelic.telemetry.micrometer`) and the one before it (`io.micrometer`) are migrated. " +
                          "A repository with a use that can't be migrated faithfully, such as a custom `HttpSender`, Kotlin code, " +
-                         "or direct use of the Telemetry SDK, is left as it is, with that use marked. " +
+                         "or direct use of the Telemetry SDK, is left as it is, with that use marked, and so is one whose Maven " +
+                         "or Gradle builds get the registry from somewhere `MigrateNewRelicRegistryDependency` can't change, " +
+                         "such as a version catalog or a parent outside the repository. " +
                          "New Relic's OTLP endpoint takes a license key, so a configuration that used an Insert API key needs a license key instead.";
 
     @Override
@@ -57,8 +59,7 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
     }
 
     public static class Accumulator {
-        boolean usesNewRelic;
-        boolean unsupported;
+        final NewRelicRepository repository = new NewRelicRepository();
     }
 
     @Override
@@ -71,13 +72,8 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
         return new TreeVisitor<Tree, ExecutionContext>() {
             @Override
             public @Nullable Tree visit(@Nullable Tree tree, ExecutionContext ctx) {
-                if (tree instanceof JavaSourceFile && UnsupportedNewRelicUsage.usesNewRelic((JavaSourceFile) tree)) {
-                    acc.usesNewRelic = true;
-                    if (!acc.unsupported) {
-                        UnsupportedNewRelicUsage unsupported = new UnsupportedNewRelicUsage();
-                        unsupported.visit(tree, ctx);
-                        acc.unsupported = unsupported.found;
-                    }
+                if (tree instanceof SourceFile) {
+                    acc.repository.scan((SourceFile) tree, ctx);
                 }
                 return tree;
             }
@@ -86,7 +82,8 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
 
     @Override
     public TreeVisitor<?, ExecutionContext> getVisitor(Accumulator acc) {
-        if (!acc.usesNewRelic) {
+        NewRelicRepository repository = acc.repository;
+        if (!repository.usesNewRelic) {
             return TreeVisitor.noop();
         }
         return new TreeVisitor<Tree, ExecutionContext>() {
@@ -95,10 +92,15 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
                 if (!(tree instanceof JavaSourceFile) || !UnsupportedNewRelicUsage.usesNewRelic((JavaSourceFile) tree)) {
                     return tree;
                 }
-                if (acc.unsupported) {
+                if (repository.unsupportedCode) {
                     return new UnsupportedNewRelicUsage().visit(tree, ctx);
                 }
-                return tree instanceof J.CompilationUnit ? new NewRelicRegistryToOtlpVisitor().visit(tree, ctx) : tree;
+                String buildBlocker = repository.buildBlocker();
+                if (buildBlocker != null) {
+                    return UnsupportedNewRelicUsage.markBuildBlocker((JavaSourceFile) tree, buildBlocker);
+                }
+                return tree instanceof J.CompilationUnit ?
+                        new NewRelicRegistryToOtlpVisitor(repository.invokedConfigMethods).visit(tree, ctx) : tree;
             }
         };
     }

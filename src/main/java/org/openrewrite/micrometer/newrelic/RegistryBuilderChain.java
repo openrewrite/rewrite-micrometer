@@ -135,13 +135,26 @@ final class RegistryBuilderChain {
             Cursor declarations = parent.getParentTreeCursor();
             if (declarations.getValue() instanceof J.VariableDeclarations &&
                 ((J.VariableDeclarations) declarations.getValue()).getVariables().size() == 1 &&
-                declarations.getParentTreeCursor().getValue() instanceof J.Block) {
+                isStatementOfCode(declarations)) {
                 return declarations.getValue();
             }
-        } else if (value instanceof J.Assignment && parent.getParentTreeCursor().getValue() instanceof J.Block) {
+        } else if (value instanceof J.Assignment && isStatementOfCode(parent)) {
             return (J.Assignment) value;
         }
         return null;
+    }
+
+    /**
+     * Whether a statement is in a block of code, after which another statement can go, rather than a field
+     * declaration in the body of a class.
+     */
+    private static boolean isStatementOfCode(Cursor statement) {
+        Cursor block = statement.getParentTreeCursor();
+        if (!(block.getValue() instanceof J.Block)) {
+            return false;
+        }
+        Object owner = block.getParentTreeCursor().getValue();
+        return !(owner instanceof J.ClassDeclaration) && !(owner instanceof J.NewClass);
     }
 
     private static boolean isNoArguments(J.NewClass newClass) {

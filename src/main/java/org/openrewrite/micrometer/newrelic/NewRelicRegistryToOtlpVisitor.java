@@ -36,6 +36,16 @@ import static org.openrewrite.micrometer.newrelic.UnsupportedNewRelicUsage.singl
  */
 class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
 
+    /**
+     * The methods of {@link NewRelicRepository#DROPPABLE_CONFIG_METHODS} that something in the repository calls, which
+     * a configuration keeps.
+     */
+    private final Set<String> invokedConfigMethods;
+
+    NewRelicRegistryToOtlpVisitor(Set<String> invokedConfigMethods) {
+        this.invokedConfigMethods = invokedConfigMethods;
+    }
+
     private static final String[][] TYPE_CHANGES = {
             {REGISTRY, OTLP_METER_REGISTRY},
             {LEGACY_REGISTRY, OTLP_METER_REGISTRY},
@@ -56,7 +66,7 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
         for (String[] typeChange : TYPE_CHANGES) {
             c = (J.CompilationUnit) new ChangeType(typeChange[0], typeChange[1], false).getVisitor().visitNonNull(c, ctx);
         }
-        return (J.CompilationUnit) new ConfigurationToOtlpConfig(configurations).visitNonNull(c, ctx);
+        return (J.CompilationUnit) new ConfigurationToOtlpConfig(configurations, invokedConfigMethods).visitNonNull(c, ctx);
     }
 
     /**
@@ -211,9 +221,11 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
         private static final AnnotationMatcher OVERRIDE = new AnnotationMatcher("@java.lang.Override");
 
         private final Set<UUID> configurations;
+        private final Set<String> invokedConfigMethods;
 
-        ConfigurationToOtlpConfig(Set<UUID> configurations) {
+        ConfigurationToOtlpConfig(Set<UUID> configurations, Set<String> invokedConfigMethods) {
             this.configurations = configurations;
+            this.invokedConfigMethods = invokedConfigMethods;
         }
 
         private boolean isConfigurationBody(Cursor blockCursor) {
@@ -251,20 +263,22 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
                 }
             }
 
-            // Audit mode and the kind of key have no counterpart, so a constant answer is dropped
+            // Audit mode and the kind of key have no counterpart, so a constant answer nothing calls is dropped
             b = b.withStatements(ListUtils.map(b.getStatements(), s -> {
                 if (s instanceof J.MethodDeclaration && hasNoParameters((J.MethodDeclaration) s) &&
-                    ("enableAuditMode".equals(((J.MethodDeclaration) s).getSimpleName()) ||
-                     "useLicenseKey".equals(((J.MethodDeclaration) s).getSimpleName())) &&
+                    NewRelicRepository.DROPPABLE_CONFIG_METHODS.contains(((J.MethodDeclaration) s).getSimpleName()) &&
+                    !invokedConfigMethods.contains(((J.MethodDeclaration) s).getSimpleName()) &&
                     singleReturnLiteral((J.MethodDeclaration) s) != null) {
                     return null;
                 }
                 return s;
             }));
 
+            // A configuration reads properties unless its get(String) answers null to everything. One that doesn't
+            // declare get(String) inherits it, or is abstract and leaves it to its subclasses.
             J.MethodDeclaration get = methods.get("get(String)");
             J.Literal getLiteral = get == null ? null : singleReturnLiteral(get);
-            boolean readsProperties = get != null && (getLiteral == null || getLiteral.getValue() != null);
+            boolean readsProperties = getLiteral == null || getLiteral.getValue() != null;
 
             StringBuilder code = new StringBuilder();
             if (readsProperties && !methods.containsKey("prefix")) {
@@ -335,12 +349,55 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
                 return s;
             }));
 
+            JavaType.Method inheritedGet = get == null ? inheritedGet(getCursor().getParentTreeCursor().getValue()) : null;
+            if (inheritedGet != null) {
+                b = withInheritedGet(b, inheritedGet);
+            }
+
             maybeAddImport(OTLP_CONFIG);
             maybeAddImport(AGGREGATION_TEMPORALITY);
             maybeAddImport("java.util.Collections");
             maybeAddImport("java.util.HashMap");
             maybeAddImport("java.util.Map");
             return b;
+        }
+
+        /**
+         * The {@code get(String)} a configuration class inherits from the class it extends, or {@code null} when it
+         * inherits only the abstract one of {@code MeterRegistryConfig}.
+         */
+        private static JavaType.@Nullable Method inheritedGet(Object owner) {
+            if (!(owner instanceof J.ClassDeclaration) || ((J.ClassDeclaration) owner).getType() == null) {
+                return null;
+            }
+            for (JavaType.FullyQualified t = ((J.ClassDeclaration) owner).getType().getSupertype();
+                 t != null && !"java.lang.Object".equals(t.getFullyQualifiedName()); t = t.getSupertype()) {
+                for (JavaType.Method method : t.getMethods()) {
+                    if ("get".equals(method.getName()) && method.getParameterTypes().size() == 1 &&
+                        TypeUtils.isString(method.getParameterTypes().get(0))) {
+                        return method;
+                    }
+                }
+            }
+            return null;
+        }
+
+        /**
+         * Gives the {@code get(..)} calls of the written methods the type of the inherited {@code get(String)} they
+         * call, which the template, not seeing the superclass, attributes to {@code MeterRegistryConfig}.
+         */
+        private static J.Block withInheritedGet(J.Block block, JavaType.Method inheritedGet) {
+            return (J.Block) new JavaIsoVisitor<Integer>() {
+                @Override
+                public J.MethodInvocation visitMethodInvocation(J.MethodInvocation method, Integer p) {
+                    J.MethodInvocation m = super.visitMethodInvocation(method, p);
+                    if ("get".equals(m.getSimpleName()) && m.getSelect() == null && m.getMethodType() != null &&
+                        TypeUtils.isOfClassType(m.getMethodType().getDeclaringType(), METER_REGISTRY_CONFIG)) {
+                        return m.withMethodType(inheritedGet).withName(m.getName().withType(inheritedGet));
+                    }
+                    return m;
+                }
+            }.visitNonNull(block, 0);
         }
 
         /**

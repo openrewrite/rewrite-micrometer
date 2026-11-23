@@ -24,6 +24,7 @@ import org.openrewrite.java.tree.*;
 import org.openrewrite.marker.SearchResult;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 
@@ -37,6 +38,21 @@ import static org.openrewrite.micrometer.newrelic.NewRelicTypes.*;
 class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
 
     private static final String PREFIX = "Not migrated to the OTLP registry: ";
+
+    private static final String STEP_METER_REGISTRY = "io.micrometer.core.instrument.step.StepMeterRegistry";
+    private static final String USED_AS_STEP_METER_REGISTRY = "the registry is used as a `StepMeterRegistry`, which `OtlpMeterRegistry` isn't";
+
+    /**
+     * Methods a configuration that extends another class must not inherit from it, since the migration reads or
+     * writes them in the configuration's own body.
+     */
+    private static final Set<String> MIGRATED_CONFIG_METHODS = new HashSet<>();
+
+    static {
+        MIGRATED_CONFIG_METHODS.addAll(CONFIG_ONLY_METHODS);
+        MIGRATED_CONFIG_METHODS.addAll(GENERATED_METHODS);
+        MIGRATED_CONFIG_METHODS.add("prefix");
+    }
 
     /**
      * Whether a source file refers to New Relic's registry or the Telemetry SDK under it.
@@ -54,6 +70,30 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
             }
         }
         return false;
+    }
+
+    /**
+     * Marks the imports of the registry in a source file, or the whole file where it imports none, with why the
+     * builds of its repository can't be migrated.
+     */
+    static JavaSourceFile markBuildBlocker(JavaSourceFile sourceFile, String reason) {
+        Set<UUID> marked = new HashSet<>();
+        JavaSourceFile s = (JavaSourceFile) new JavaIsoVisitor<Set<UUID>>() {
+            @Override
+            public J.Import visitImport(J.Import anImport, Set<UUID> marked) {
+                if (isNewRelicTypeName(anImport.getTypeName())) {
+                    marked.add(anImport.getId());
+                    return SearchResult.found(anImport, PREFIX + reason);
+                }
+                return anImport;
+            }
+
+            @Override
+            public J.ClassDeclaration visitClassDeclaration(J.ClassDeclaration classDecl, Set<UUID> marked) {
+                return classDecl;
+            }
+        }.visitNonNull(sourceFile, marked);
+        return marked.isEmpty() ? SearchResult.found(s, PREFIX + reason) : s;
     }
 
     /**
@@ -154,6 +194,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
         if (type == null) {
             return m;
         }
+        if (passesRegistryAsStepMeterRegistry(type, method.getArguments())) {
+            return mark(m, USED_AS_STEP_METER_REGISTRY);
+        }
         JavaType.FullyQualified declaringType = type.getDeclaringType();
         if (isRegistryBuilder(declaringType) || TypeUtils.isOfClassType(declaringType, ATTRIBUTES) ||
             isRegistry(declaringType) && "builder".equals(method.getSimpleName())) {
@@ -162,7 +205,7 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
                 if (chain != null && chain.unsupportedReason != null) {
                     return mark(m, chain.unsupportedReason);
                 } else if (chain != null) {
-                    return mark(m, "the common attributes are only migrated where the registry is assigned to a variable");
+                    return mark(m, "the common attributes are only migrated where a statement in a block of code assigns the registry to a variable");
                 } else if (!isInSelectOfBuild()) {
                     return mark(m, "the registry builder is used outside a `builder(..)...build()` chain");
                 }
@@ -171,6 +214,56 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
             return mark(m, "`OtlpConfig` has no `" + method.getSimpleName() + "()`");
         }
         return m;
+    }
+
+    private static boolean passesRegistryAsStepMeterRegistry(JavaType.@Nullable Method type, List<Expression> arguments) {
+        if (type == null) {
+            return false;
+        }
+        List<JavaType> parameters = type.getParameterTypes();
+        for (int i = 0; i < arguments.size() && i < parameters.size(); i++) {
+            if (TypeUtils.isOfClassType(parameters.get(i), STEP_METER_REGISTRY) && isRegistry(arguments.get(i).getType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public J.VariableDeclarations visitVariableDeclarations(J.VariableDeclarations multiVariable, ExecutionContext ctx) {
+        J.VariableDeclarations v = super.visitVariableDeclarations(multiVariable, ctx);
+        if (TypeUtils.isOfClassType(multiVariable.getType(), STEP_METER_REGISTRY)) {
+            return mark(v, USED_AS_STEP_METER_REGISTRY);
+        }
+        return v;
+    }
+
+    @Override
+    public J.MethodDeclaration visitMethodDeclaration(J.MethodDeclaration method, ExecutionContext ctx) {
+        J.MethodDeclaration m = super.visitMethodDeclaration(method, ctx);
+        if (method.getReturnTypeExpression() != null &&
+            TypeUtils.isOfClassType(method.getReturnTypeExpression().getType(), STEP_METER_REGISTRY)) {
+            return mark(m, USED_AS_STEP_METER_REGISTRY);
+        }
+        return m;
+    }
+
+    @Override
+    public J.TypeCast visitTypeCast(J.TypeCast typeCast, ExecutionContext ctx) {
+        J.TypeCast t = super.visitTypeCast(typeCast, ctx);
+        if (TypeUtils.isOfClassType(typeCast.getType(), STEP_METER_REGISTRY)) {
+            return mark(t, USED_AS_STEP_METER_REGISTRY);
+        }
+        return t;
+    }
+
+    @Override
+    public J.Lambda visitLambda(J.Lambda lambda, ExecutionContext ctx) {
+        J.Lambda l = super.visitLambda(lambda, ctx);
+        if (isAssignableToRegistryConfig(lambda.getType())) {
+            return mark(l, "a lambda implements `NewRelicRegistryConfig`");
+        }
+        return l;
     }
 
     /**
@@ -192,6 +285,12 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     @Override
     public J.NewClass visitNewClass(J.NewClass newClass, ExecutionContext ctx) {
         J.NewClass n = super.visitNewClass(newClass, ctx);
+        if (passesRegistryAsStepMeterRegistry(newClass.getConstructorType(), newClass.getArguments())) {
+            return mark(n, USED_AS_STEP_METER_REGISTRY);
+        }
+        if (isRegistry(newClass.getType())) {
+            return mark(n, "the registry is constructed without its builder");
+        }
         if ((isRegistryBuilder(newClass.getType()) || TypeUtils.isOfClassType(newClass.getType(), ATTRIBUTES)) &&
             !migratableChainMembers.contains(newClass.getId()) && !isInSelectOfBuild()) {
             return mark(n, "`" + ((JavaType.FullyQualified) newClass.getType()).getClassName() +
@@ -210,9 +309,18 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     @Override
     public J.ClassDeclaration visitClassDeclaration(J.ClassDeclaration classDecl, ExecutionContext ctx) {
         J.ClassDeclaration c = super.visitClassDeclaration(classDecl, ctx);
+        if (classDecl.getExtends() != null && isRegistry(classDecl.getExtends().getType())) {
+            return mark(c, "extends the registry");
+        }
         if (implementsRegistryConfigDirectly(classDecl)) {
             if (classDecl.getKind() == J.ClassDeclaration.Kind.Type.Interface) {
                 return mark(c, "an interface that extends `NewRelicRegistryConfig`");
+            }
+            if (classDecl.getExtends() != null) {
+                String reason = inheritedConfigMethod(classDecl.getExtends());
+                if (reason != null) {
+                    return mark(c, reason);
+                }
             }
             String reason = unsupportedConfiguration(classDecl.getBody());
             if (reason != null) {
@@ -233,6 +341,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     @Override
     public J.MemberReference visitMemberReference(J.MemberReference memberRef, ExecutionContext ctx) {
         J.MemberReference m = super.visitMemberReference(memberRef, ctx);
+        if (isAssignableToRegistryConfig(memberRef.getType())) {
+            return mark(m, "a method reference implements `NewRelicRegistryConfig`");
+        }
         JavaType.Method type = memberRef.getMethodType();
         if (type != null && (isRegistryBuilder(type.getDeclaringType()) ||
                              isRegistry(type.getDeclaringType()) && "builder".equals(type.getName()) ||
@@ -240,6 +351,27 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
             return mark(m, "a method reference to `" + type.getName() + "`");
         }
         return m;
+    }
+
+    /**
+     * Why a configuration can't be migrated for what it inherits from the class it extends, or {@code null} when
+     * that class declares none of the methods the migration reads or writes.
+     */
+    private static @Nullable String inheritedConfigMethod(TypeTree superclass) {
+        JavaType.FullyQualified type = TypeUtils.asFullyQualified(superclass.getType());
+        if (type == null || type instanceof JavaType.Unknown) {
+            return "the configuration extends a class whose type isn't known";
+        }
+        Set<String> seen = new HashSet<>();
+        for (JavaType.FullyQualified t = type; t != null && !"java.lang.Object".equals(t.getFullyQualifiedName()) &&
+                                               seen.add(t.getFullyQualifiedName()); t = t.getSupertype()) {
+            for (JavaType.Method method : t.getMethods()) {
+                if (MIGRATED_CONFIG_METHODS.contains(method.getName()) && method.getParameterTypes().isEmpty()) {
+                    return "the configuration inherits `" + method.getName() + "()` from `" + t.getClassName() + "`";
+                }
+            }
+        }
+        return null;
     }
 
     static boolean implementsRegistryConfigDirectly(J.ClassDeclaration classDecl) {

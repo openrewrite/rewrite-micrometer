@@ -25,8 +25,9 @@ description: >-
   service name, step and common attributes, and delta temporality as the New Relic registry used. It swaps the dependency
   in the Micrometer version the project resolves, and raises Micrometer to 1.12 where it is older than 1.11, the first
   version whose `OtlpConfig` can send New Relic's `api-key` header. A repository with a use it can't migrate faithfully,
-  such as a custom `HttpSender` or Kotlin code, is left as it is, with that use marked. New Relic's OTLP endpoint takes a
-  license key, so a configuration that used an Insert API key needs a license key instead.
+  such as a custom `HttpSender` or Kotlin code, or whose builds get the registry from somewhere it can't change, such as
+  a version catalog or a parent outside the repository, is left as it is, with the uses of the registry marked. New
+  Relic's OTLP endpoint takes a license key, so a configuration that used an Insert API key needs a license key instead.
 tags:
   - micrometer
   - newrelic

@@ -47,6 +47,7 @@ final class NewRelicTypes {
     static final String OTLP_METER_REGISTRY = "io.micrometer.registry.otlp.OtlpMeterRegistry";
     static final String AGGREGATION_TEMPORALITY = "io.micrometer.registry.otlp.AggregationTemporality";
     static final String MICROMETER_CLOCK = "io.micrometer.core.instrument.Clock";
+    static final String METER_REGISTRY_CONFIG = "io.micrometer.core.instrument.config.MeterRegistryConfig";
 
     static final String GROUP_ID = "com.newrelic.telemetry";
     static final String ARTIFACT_ID = "micrometer-registry-new-relic";
