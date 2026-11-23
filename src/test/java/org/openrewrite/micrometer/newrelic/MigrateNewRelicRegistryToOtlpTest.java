@@ -1118,4 +1118,91 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
           )
         );
     }
+
+    //language=xml
+    private static final String PLAIN_POM_BEFORE = """
+      <project>
+          <modelVersion>4.0.0</modelVersion>
+          <groupId>com.example</groupId>
+          <artifactId>app</artifactId>
+          <version>1.0.0</version>
+          <dependencies>
+              <dependency>
+                  <groupId>io.micrometer</groupId>
+                  <artifactId>micrometer-core</artifactId>
+                  <version>1.14.5</version>
+              </dependency>
+              <dependency>
+                  <groupId>com.newrelic.telemetry</groupId>
+                  <artifactId>micrometer-registry-new-relic</artifactId>
+                  <version>0.10.0</version>
+              </dependency>
+          </dependencies>
+      </project>
+      """;
+
+    @Test
+    void unreadableBuildOfAnotherModuleDoesNotStopTheMigration() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=xml
+            pomXml(
+              PLAIN_POM_BEFORE,
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                            <version>1.14.5</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                            <version>1.14.5</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          ),
+          text(
+            "<project><parent><artifactId>unpublished</artifactId></parent></project>",
+            spec -> spec.path("examples/other/pom.xml")
+          )
+        );
+    }
+
+    @Test
+    void unreadableBuildOfTheCodeLeavesTheRepositoryAlone() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE,
+              """
+                /*~~(Not migrated to the OTLP registry: `app/pom.xml`, which builds `app/src/main/java/Metrics.java`, couldn't be read as a Maven or Gradle build)~~>*/import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+                /*~~(Not migrated to the OTLP registry: `app/pom.xml`, which builds `app/src/main/java/Metrics.java`, couldn't be read as a Maven or Gradle build)~~>*/import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+                class Metrics {
+                    NewRelicRegistry registry(NewRelicRegistryConfig config) {
+                        return NewRelicRegistry.builder(config).build();
+                    }
+                }
+                """
+            )),
+            text(
+              "<project><parent><artifactId>unpublished</artifactId></parent></project>",
+              spec -> spec.path("pom.xml")
+            )
+          ),
+          mavenProject("lib",
+            //language=xml
+            pomXml(PLAIN_POM_BEFORE.replace("<artifactId>app</artifactId>", "<artifactId>lib</artifactId>"))
+          )
+        );
+    }
 }

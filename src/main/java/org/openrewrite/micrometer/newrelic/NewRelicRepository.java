@@ -73,19 +73,20 @@ final class NewRelicRepository {
     final Map<Path, MavenModule> mavenModules = new LinkedHashMap<>();
     final Map<Path, GradleBuild> gradleBuilds = new LinkedHashMap<>();
     final Set<Path> catalogsDeclaringNewRelic = new LinkedHashSet<>();
-
-    /**
-     * Poms and Gradle build files that failed to parse, or poms without the model of their build.
-     */
-    final Set<Path> unreadBuildFiles = new LinkedHashSet<>();
-
-    /**
-     * Gradle build files without the model of their build, which a separate build such as {@code buildSrc} may also
-     * lack.
-     */
-    final Set<Path> gradleBuildsWithoutModel = new LinkedHashSet<>();
     final Set<Path> gradlePropertiesFiles = new HashSet<>();
     final Set<Path> settingsDirectories = new HashSet<>();
+
+    /**
+     * The source files that use the registry.
+     */
+    final Set<Path> newRelicSources = new LinkedHashSet<>();
+
+    /**
+     * The directories with a pom or Gradle build file that has the model of its build, and those with one that
+     * doesn't, as when it failed to parse.
+     */
+    final Set<Path> readBuildDirectories = new HashSet<>();
+    final Map<Path, Path> unreadBuildFiles = new LinkedHashMap<>();
 
     private @Nullable Plan plan;
 
@@ -101,6 +102,7 @@ final class NewRelicRepository {
             }
             if (UnsupportedNewRelicUsage.usesNewRelic(java)) {
                 usesNewRelic = true;
+                newRelicSources.add(path);
                 if (!unsupportedCode) {
                     UnsupportedNewRelicUsage unsupported = new UnsupportedNewRelicUsage();
                     unsupported.visit(java, ctx);
@@ -117,12 +119,11 @@ final class NewRelicRepository {
         }
 
         String fileName = path.getFileName().toString();
-        if (("pom.xml".equals(fileName) || IsBuildGradle.matches(path)) && !isTestResource(path) &&
-            !mavenModules.containsKey(path) && !gradleBuilds.containsKey(path)) {
-            if (sourceFile instanceof JavaSourceFile) {
-                gradleBuildsWithoutModel.add(path);
+        if (("pom.xml".equals(fileName) || IsBuildGradle.matches(path)) && !isTestResource(path)) {
+            if (mavenModules.containsKey(path) || gradleBuilds.containsKey(path)) {
+                readBuildDirectories.add(parent(path));
             } else {
-                unreadBuildFiles.add(path);
+                unreadBuildFiles.putIfAbsent(parent(path), path);
             }
         }
         if ("gradle.properties".equals(fileName)) {
@@ -157,6 +158,25 @@ final class NewRelicRepository {
             plan = usesNewRelic ? new Plan(this) : new Plan();
         }
         return plan;
+    }
+
+    /**
+     * The build file of the nearest directory above a source file that has one, when that build file has no model of
+     * its build.
+     */
+    private @Nullable Path unreadBuildOf(Path source) {
+        for (Path directory = parent(source); ; directory = parent(directory)) {
+            if (readBuildDirectories.contains(directory)) {
+                return null;
+            }
+            Path unread = unreadBuildFiles.get(directory);
+            if (unread != null) {
+                return unread;
+            }
+            if (directory.toString().isEmpty()) {
+                return null;
+            }
+        }
     }
 
     private static boolean isTestResource(Path path) {
@@ -416,12 +436,10 @@ final class NewRelicRepository {
             for (Path catalog : repository.catalogsDeclaringNewRelic) {
                 block("`" + catalog + "` declares the registry in a version catalog");
             }
-            for (Path unread : repository.unreadBuildFiles) {
-                block("`" + unread + "` couldn't be read as a Maven or Gradle build");
-            }
-            if (repository.gradleBuilds.isEmpty()) {
-                for (Path unread : repository.gradleBuildsWithoutModel) {
-                    block("`" + unread + "` couldn't be read as a Gradle build");
+            for (Path source : repository.newRelicSources) {
+                Path unread = repository.unreadBuildOf(source);
+                if (unread != null) {
+                    block("`" + unread + "`, which builds `" + source + "`, couldn't be read as a Maven or Gradle build");
                 }
             }
             if (repository.mavenModules.isEmpty() && repository.gradleBuilds.isEmpty()) {
