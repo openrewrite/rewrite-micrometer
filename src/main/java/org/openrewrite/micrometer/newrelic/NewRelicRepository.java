@@ -18,6 +18,8 @@ package org.openrewrite.micrometer.newrelic;
 import org.jspecify.annotations.Nullable;
 import org.openrewrite.ExecutionContext;
 import org.openrewrite.SourceFile;
+import org.openrewrite.text.PlainText;
+import org.openrewrite.tree.ParseError;
 import org.openrewrite.gradle.IsBuildGradle;
 import org.openrewrite.gradle.marker.GradleDependencyConfiguration;
 import org.openrewrite.gradle.marker.GradlePluginDescriptor;
@@ -82,6 +84,12 @@ final class NewRelicRepository {
     final Set<Path> newRelicSources = new LinkedHashSet<>();
 
     /**
+     * Source files that refer to the registry but couldn't be parsed, so the migration can neither read nor change
+     * them.
+     */
+    final Set<Path> unparsedNewRelicSources = new LinkedHashSet<>();
+
+    /**
      * The directories with a pom or Gradle build file that has the model of its build, and those with one that
      * doesn't, as when it failed to parse.
      */
@@ -116,6 +124,13 @@ final class NewRelicRepository {
         } else if (sourceFile instanceof Xml.Document) {
             sourceFile.getMarkers().findFirst(MavenResolutionResult.class)
                     .ifPresent(result -> mavenModules.put(path, new MavenModule(path, result)));
+        } else if ((sourceFile instanceof ParseError || sourceFile instanceof PlainText) && isJvmSource(path)) {
+            String text = sourceFile.printAll();
+            if (text.contains(TELEMETRY_PACKAGE_PREFIX) || text.contains(LEGACY_REGISTRY) ||
+                text.contains(LEGACY_REGISTRY_CONFIG)) {
+                usesNewRelic = true;
+                unparsedNewRelicSources.add(path);
+            }
         }
 
         String fileName = path.getFileName().toString();
@@ -179,6 +194,11 @@ final class NewRelicRepository {
         }
     }
 
+    private static boolean isJvmSource(Path path) {
+        String name = path.getFileName().toString();
+        return name.endsWith(".java") || name.endsWith(".kt") || name.endsWith(".groovy");
+    }
+
     private static boolean isTestResource(Path path) {
         String p = path.toString().replace('\\', '/');
         return p.startsWith("src/") || p.contains("/src/");
@@ -226,7 +246,11 @@ final class NewRelicRepository {
         final boolean micrometerCoreManaged;
         boolean otherDependenciesBringMicrometerCore;
         final boolean importsMicrometerBom;
-        final boolean managesOtlp;
+
+        /**
+         * The OTLP registry's version where a BOM or parent manages it.
+         */
+        final @Nullable String managedOtlpVersion;
 
         MavenModule(Path path, MavenResolutionResult result) {
             this.path = path;
@@ -287,24 +311,19 @@ final class NewRelicRepository {
             this.inheritsMicrometerVersionProperty = pom.getProperties().containsKey(MICROMETER_VERSION_PROPERTY);
 
             boolean importsBom = false;
-            boolean managesOtlp = false;
             for (ResolvedManagedDependency managed : pom.getDependencyManagement()) {
-                if (!MICROMETER_GROUP_ID.equals(managed.getGroupId())) {
-                    continue;
-                }
-                if (MICROMETER_CORE.equals(managed.getArtifactId()) && !importsBom) {
+                if (MICROMETER_GROUP_ID.equals(managed.getGroupId()) && MICROMETER_CORE.equals(managed.getArtifactId())) {
                     ResolvedGroupArtifactVersion bom = managed.getBomGav();
                     importsBom = bom != null && MICROMETER_GROUP_ID.equals(bom.getGroupId()) &&
                                  "micrometer-bom".equals(bom.getArtifactId());
-                } else if (OTLP_ARTIFACT_ID.equals(managed.getArtifactId())) {
-                    managesOtlp = true;
+                    break;
                 }
             }
             this.importsMicrometerBom = importsBom;
-            this.managesOtlp = managesOtlp;
+            this.managedOtlpVersion = pom.getManagedVersion(MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, null, null);
         }
 
-        private static boolean brings(ResolvedDependency dependency, String groupId, String artifactId,
+        static boolean brings(ResolvedDependency dependency, String groupId, String artifactId,
                                       Set<ResolvedGroupArtifactVersion> seen) {
             for (ResolvedDependency transitive : dependency.getDependencies()) {
                 if (groupId.equals(transitive.getGroupId()) && artifactId.equals(transitive.getArtifactId())) {
@@ -332,8 +351,15 @@ final class NewRelicRepository {
         int newRelicDeclarations;
         boolean declaresMicrometerCoreVersion;
 
+        final String coordinates;
         final boolean requestsNewRelic;
         final boolean resolvesNewRelic;
+
+        /**
+         * The direct dependencies, as {@code groupId:artifactId}, that bring the registry in transitively.
+         */
+        final Set<String> bringingNewRelic = new TreeSet<>();
+
         final @Nullable String micrometerVersion;
         final boolean appliesDependencyManagement;
 
@@ -362,6 +388,21 @@ final class NewRelicRepository {
             }
             this.requestsNewRelic = requests;
             this.resolvesNewRelic = resolves;
+            this.coordinates = project.getGroup() + ":" + project.getName();
+            if (resolves) {
+                for (String name : new String[]{"compileClasspath", "runtimeClasspath"}) {
+                    GradleDependencyConfiguration configuration = project.getConfiguration(name);
+                    if (configuration == null) {
+                        continue;
+                    }
+                    for (ResolvedDependency dependency : configuration.getDirectResolved()) {
+                        if (!isNewRelic(dependency.getGroupId(), dependency.getArtifactId()) &&
+                            MavenModule.brings(dependency, GROUP_ID, ARTIFACT_ID, new HashSet<>())) {
+                            bringingNewRelic.add(dependency.getGroupId() + ":" + dependency.getArtifactId());
+                        }
+                    }
+                }
+            }
 
             String micrometer = null;
             for (String name : new String[]{"compileClasspath", "runtimeClasspath"}) {
@@ -400,11 +441,16 @@ final class NewRelicRepository {
          * The OTLP registry's version, or {@code null} where a BOM manages it.
          */
         final @Nullable String otlpVersion;
-        final boolean raiseMicrometerCore;
 
-        Change(@Nullable String otlpVersion, boolean raiseMicrometerCore) {
+        /**
+         * Whether a declaration without a version gets one, since what manages the registry's version is outside the
+         * repository and won't manage the OTLP registry.
+         */
+        final boolean declareVersion;
+
+        Change(@Nullable String otlpVersion, boolean declareVersion) {
             this.otlpVersion = otlpVersion;
-            this.raiseMicrometerCore = raiseMicrometerCore;
+            this.declareVersion = declareVersion;
         }
     }
 
@@ -416,6 +462,11 @@ final class NewRelicRepository {
         String buildBlocker;
 
         final Map<Path, Change> changes = new HashMap<>();
+
+        /**
+         * The poms and Gradle build files whose own {@code micrometer-core} declaration gets the newer version.
+         */
+        final Set<Path> micrometerCoreRaises = new LinkedHashSet<>();
 
         /**
          * The poms that get the {@code micrometer.version} property Spring Boot's dependency management reads.
@@ -442,8 +493,11 @@ final class NewRelicRepository {
                     block("`" + unread + "`, which builds `" + source + "`, couldn't be read as a Maven or Gradle build");
                 }
             }
+            for (Path unparsed : repository.unparsedNewRelicSources) {
+                block("`" + unparsed + "` refers to the registry but couldn't be parsed");
+            }
             if (repository.mavenModules.isEmpty() && repository.gradleBuilds.isEmpty()) {
-                // No build model to check against, as in a repository built some other way
+                block("the repository has no Maven or Gradle build whose dependencies the migration can change");
                 return;
             }
             boolean declared = false;
@@ -486,41 +540,64 @@ final class NewRelicRepository {
             String highest = null;
             List<MavenModule> withoutMicrometer = new ArrayList<>();
             for (MavenModule module : modules.values()) {
-                if (!module.requestsNewRelic && !module.managesNewRelic) {
+                // A module that gets the registry from another module in the repository needs the same Micrometer
+                boolean swaps = module.requestsNewRelic || module.managesNewRelic;
+                if (!swaps && !module.resolvesNewRelic) {
                     continue;
                 }
+                boolean declareVersion = module.requestsNewRelic && !managedByItselfOrAncestor(module, modules);
                 String micrometer = module.micrometerVersion;
                 if (micrometer == null) {
-                    withoutMicrometer.add(module);
+                    if (swaps) {
+                        withoutMicrometer.add(module);
+                    }
                     continue;
                 }
+                String otlpVersion;
                 if (!needsNewerMicrometer(micrometer)) {
-                    changes.put(module.path, new Change(module.managesOtlp ? null : micrometer, false));
-                    highest = highest(highest, micrometer);
-                    continue;
-                }
-                highest = highest(highest, MICROMETER_VERSION);
-                MavenModule target = micrometerVersionPropertyTarget(module, modules);
-                if (target != null) {
-                    micrometerVersionProperties.add(target.path);
-                    // Spring Boot 2.2 and later import micrometer-bom in the version of that property, and every
-                    // micrometer-bom since 1.9 manages the OTLP registry
-                    changes.put(module.path, new Change(module.importsMicrometerBom ? null : MICROMETER_VERSION, false));
-                } else if (module.declaresMicrometerCoreVersion) {
-                    changes.put(module.path, new Change(MICROMETER_VERSION, true));
-                } else if (!module.micrometerCoreManaged && !module.otherDependenciesBringMicrometerCore) {
-                    // The OTLP registry brings Micrometer in its own version
-                    changes.put(module.path, new Change(MICROMETER_VERSION, false));
+                    // A BOM that manages the OTLP registry in another version than the Micrometer the project
+                    // resolves, such as one whose micrometer-core the project overrides, doesn't decide it
+                    otlpVersion = micrometer.equals(module.managedOtlpVersion) ? null : micrometer;
                 } else {
-                    block("`" + module.path + "` resolves Micrometer " + micrometer + ", and has neither a `" +
-                          MICROMETER_VERSION_PROPERTY + "` property nor a `micrometer-core` dependency to raise it to " +
-                          MICROMETER_VERSION + " with");
+                    MavenModule target = micrometerVersionPropertyTarget(module, modules);
+                    if (target != null) {
+                        micrometerVersionProperties.add(target.path);
+                        // Spring Boot 2.2 and later import micrometer-bom in the version of that property, and every
+                        // micrometer-bom since 1.9 manages the OTLP registry
+                        otlpVersion = module.importsMicrometerBom ? null : MICROMETER_VERSION;
+                    } else if (module.declaresMicrometerCoreVersion) {
+                        micrometerCoreRaises.add(module.path);
+                        otlpVersion = MICROMETER_VERSION;
+                    } else if (!module.micrometerCoreManaged && (!swaps || !module.otherDependenciesBringMicrometerCore)) {
+                        // The OTLP registry brings Micrometer in its own version
+                        otlpVersion = MICROMETER_VERSION;
+                    } else {
+                        block("`" + module.path + "` resolves Micrometer " + micrometer + ", and has neither a `" +
+                              MICROMETER_VERSION_PROPERTY + "` property nor a `micrometer-core` dependency to raise it to " +
+                              MICROMETER_VERSION + " with");
+                        continue;
+                    }
+                }
+                if (swaps) {
+                    highest = highest(highest, needsNewerMicrometer(micrometer) ? MICROMETER_VERSION : micrometer);
+                    changes.put(module.path, new Change(otlpVersion, declareVersion && otlpVersion != null));
                 }
             }
             for (MavenModule module : withoutMicrometer) {
                 // A parent that manages the registry for its modules gets the version they need
-                changes.put(module.path, new Change(highest == null ? MICROMETER_VERSION : highest, false));
+                changes.put(module.path, new Change(highest == null ? MICROMETER_VERSION : highest,
+                        module.requestsNewRelic && !managedByItselfOrAncestor(module, modules)));
             }
+        }
+
+        private static boolean managedByItselfOrAncestor(MavenModule module, Map<Path, MavenModule> modules) {
+            Set<Path> seen = new HashSet<>();
+            for (MavenModule m = module; m != null && seen.add(m.path); m = m.parent == null ? null : modules.get(m.parent)) {
+                if (m.managesNewRelic) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static boolean declaredByItselfOrAncestor(MavenModule module, Map<Path, MavenModule> modules) {
@@ -556,8 +633,10 @@ final class NewRelicRepository {
         private void planGradle(NewRelicRepository repository) {
             Collection<GradleBuild> builds = repository.gradleBuilds.values();
             boolean anyRequests = false;
+            Set<String> projectCoordinates = new HashSet<>();
             for (GradleBuild build : builds) {
                 anyRequests |= build.requestsNewRelic;
+                projectCoordinates.add(build.coordinates);
             }
             for (GradleBuild build : builds) {
                 if (build.requestsNewRelic) {
@@ -569,8 +648,15 @@ final class NewRelicRepository {
                         block("`" + build.path + "` gets the registry from a declaration the migration can't change, " +
                               "such as one in a version catalog or a convention plugin");
                     }
-                } else if (build.resolvesNewRelic && !anyRequests) {
-                    block("`" + build.path + "` gets the registry from outside the repository");
+                } else if (build.resolvesNewRelic) {
+                    for (String bringing : build.bringingNewRelic) {
+                        if (!projectCoordinates.contains(bringing)) {
+                            block("`" + build.path + "` gets the registry through `" + bringing + "`, from outside the repository");
+                        }
+                    }
+                    if (build.bringingNewRelic.isEmpty() && !anyRequests) {
+                        block("`" + build.path + "` gets the registry from outside the repository");
+                    }
                 }
             }
 
@@ -580,23 +666,32 @@ final class NewRelicRepository {
                 }
                 String micrometer = null;
                 boolean raise = false;
-                boolean dependencyManagement = false;
                 for (GradleBuild reached : builds) {
-                    if (reached == build || reached.requestsNewRelic && build.reaches(reached.project)) {
-                        if (reached.micrometerVersion != null) {
-                            raise |= needsNewerMicrometer(reached.micrometerVersion);
-                            micrometer = highest(micrometer, reached.micrometerVersion);
-                        }
-                        dependencyManagement |= reached.appliesDependencyManagement;
+                    if ((reached == build || reached.requestsNewRelic && build.reaches(reached.project)) &&
+                        reached.micrometerVersion != null) {
+                        raise |= needsNewerMicrometer(reached.micrometerVersion);
+                        micrometer = highest(micrometer, reached.micrometerVersion);
                     }
                 }
-                if (raise || micrometer == null) {
-                    changes.put(build.path, new Change(MICROMETER_VERSION, raise && build.declaresMicrometerCoreVersion));
-                    if (raise && !build.declaresMicrometerCoreVersion && dependencyManagement) {
-                        gradlePropertiesDirectories.add(rootDirectory(build.path, repository.settingsDirectories));
-                    }
-                } else {
-                    changes.put(build.path, new Change(micrometer, false));
+                if (micrometer == null) {
+                    block("`" + build.path + "` declares the registry for projects whose Micrometer the migration can't see, " +
+                          "such as ones without a build file of their own");
+                    continue;
+                }
+                changes.put(build.path, new Change(raise ? MICROMETER_VERSION : micrometer, false));
+            }
+
+            // Every project that gets the registry, by declaring it or from another project, moves to a Micrometer
+            // the OTLP registry works with
+            for (GradleBuild build : builds) {
+                if (!build.resolvesNewRelic || build.micrometerVersion == null ||
+                    !needsNewerMicrometer(build.micrometerVersion)) {
+                    continue;
+                }
+                if (build.declaresMicrometerCoreVersion) {
+                    micrometerCoreRaises.add(build.path);
+                } else if (build.appliesDependencyManagement) {
+                    gradlePropertiesDirectories.add(rootDirectory(build.path, repository.settingsDirectories));
                 }
             }
         }

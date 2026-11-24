@@ -23,6 +23,7 @@ import org.openrewrite.test.RecipeSpec;
 import org.openrewrite.test.RewriteTest;
 
 import static org.openrewrite.java.Assertions.java;
+import static org.openrewrite.maven.Assertions.pomXml;
 
 class MigrateNewRelicRegistryCodeTest implements RewriteTest {
 
@@ -35,10 +36,36 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
               "micrometer-commons-1.11", "micrometer-observation-1.11", "micrometer-registry-otlp-1.11"));
     }
 
+    /**
+     * The build of the code, which the migration needs to be able to change before it changes the code.
+     */
+    //language=xml
+    private static final String POM = """
+      <project>
+          <modelVersion>4.0.0</modelVersion>
+          <groupId>com.example</groupId>
+          <artifactId>app</artifactId>
+          <version>1.0.0</version>
+          <dependencies>
+              <dependency>
+                  <groupId>io.micrometer</groupId>
+                  <artifactId>micrometer-core</artifactId>
+                  <version>1.14.5</version>
+              </dependency>
+              <dependency>
+                  <groupId>com.newrelic.telemetry</groupId>
+                  <artifactId>micrometer-registry-new-relic</artifactId>
+                  <version>0.10.0</version>
+              </dependency>
+          </dependencies>
+      </project>
+      """;
+
     @DocumentExample
     @Test
     void readmeConfiguration() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -171,6 +198,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
             .classpathFromResources(new InMemoryExecutionContext(),
               "micrometer-registry-new-relic-0.5", "telemetry-0.4", "micrometer-core-1.11",
               "micrometer-commons-1.11", "micrometer-observation-1.11", "micrometer-registry-otlp-1.11")),
+          pomXml(POM),
           //language=java
           java(
             """
@@ -291,6 +319,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void customHttpSenderLeavesTheRepositoryAlone() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -335,6 +364,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void configMethodCalledFromOutside() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -362,6 +392,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void namedConfigurationReadingProperties() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -450,6 +481,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void euEndpointLiteral() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -533,6 +565,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void noChangeWithoutNewRelic() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -549,6 +582,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void commonAttributesOfAFieldInitializerAreMarked() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -588,6 +622,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void configurationAsLambdaOrMethodReferenceIsMarked() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -640,6 +675,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void configurationInheritingGetReadsNewRelicProperties() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -724,6 +760,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void configurationInheritingUriIsMarked() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -763,6 +800,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void licenseKeyFlagThatIsCalledStays() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """
@@ -847,6 +885,7 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     @Test
     void registryUsedAsStepMeterRegistryIsMarked() {
         rewriteRun(
+          pomXml(POM),
           //language=java
           java(
             """

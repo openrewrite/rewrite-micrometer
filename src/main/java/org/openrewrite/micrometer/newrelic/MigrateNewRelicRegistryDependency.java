@@ -30,9 +30,13 @@ import org.openrewrite.java.tree.J;
 import org.openrewrite.java.tree.JavaSourceFile;
 import org.openrewrite.maven.*;
 import org.openrewrite.maven.tree.MavenResolutionResult;
+import org.openrewrite.properties.ChangePropertyValue;
 import org.openrewrite.properties.PropertiesParser;
 import org.openrewrite.properties.tree.Properties;
+import org.openrewrite.xml.AddToTagVisitor;
+import org.openrewrite.xml.ChangeTagValueVisitor;
 import org.openrewrite.xml.RemoveContentVisitor;
+import org.openrewrite.xml.TagNameComparator;
 import org.openrewrite.xml.tree.Content;
 import org.openrewrite.xml.tree.Xml;
 
@@ -136,9 +140,11 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 if (repository.usesNewRelic && sourceFile instanceof Properties.File &&
                     "gradle.properties".equals(path.getFileName().toString()) &&
                     repository.plan().gradlePropertiesDirectories.contains(parent(path))) {
+                    Tree t = new ChangePropertyValue(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION, null, false, null)
+                            .getVisitor().visitNonNull(sourceFile, ctx);
                     return org.openrewrite.properties.AddProperty.builder()
                             .property(MICROMETER_VERSION_PROPERTY).value(MICROMETER_VERSION).build()
-                            .getVisitor().visitNonNull(sourceFile, ctx);
+                            .getVisitor().visitNonNull(t, ctx);
                 }
                 return tree;
             }
@@ -154,22 +160,21 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 } else {
                     NewRelicRepository.Plan plan = repository.plan();
                     if (plan.micrometerVersionProperties.contains(module.path)) {
-                        t = new AddProperty(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION, false, false)
+                        t = new MicrometerVersionProperty().visitNonNull(t, ctx);
+                    }
+                    if (plan.micrometerCoreRaises.contains(module.path)) {
+                        t = new ChangeDependencyGroupIdAndArtifactId(MICROMETER_GROUP_ID, MICROMETER_CORE,
+                                null, null, MICROMETER_VERSION, null)
                                 .getVisitor().visitNonNull(t, ctx);
                     }
                     Change change = plan.changes.get(module.path);
                     if (change == null) {
                         return t;
                     }
-                    if (change.raiseMicrometerCore) {
-                        t = new ChangeDependencyGroupIdAndArtifactId(MICROMETER_GROUP_ID, MICROMETER_CORE,
-                                null, null, MICROMETER_VERSION, null)
-                                .getVisitor().visitNonNull(t, ctx);
-                    }
                     // The versions are set here rather than by ChangeDependencyGroupIdAndArtifactId, which decides
                     // whether the OTLP registry is managed from a model that a failed re-resolution leaves stale,
                     // and which writes the new version into a property named for the New Relic registry
-                    t = new NewRelicVersion(change.otlpVersion).visitNonNull(t, ctx);
+                    t = new NewRelicVersion(change.otlpVersion, change.declareVersion).visitNonNull(t, ctx);
                     t = new ChangeDependencyGroupIdAndArtifactId(GROUP_ID, ARTIFACT_ID,
                             MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, null, null, false, false)
                             .getVisitor().visitNonNull(t, ctx);
@@ -191,20 +196,18 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
             }
 
             private Tree visitGradleBuild(JavaSourceFile build, GradleBuild gradleBuild, ExecutionContext ctx) {
-                if (gradleBuild.newRelicDeclarations == 0) {
-                    return build;
-                }
                 if (!repository.usesNewRelic) {
-                    return new RemoveDependency(GROUP_ID, ARTIFACT_ID, null).getVisitor().visitNonNull(build, ctx);
-                }
-                Change change = repository.plan().changes.get(gradleBuild.path);
-                if (change == null || change.otlpVersion == null) {
-                    return build;
+                    return gradleBuild.newRelicDeclarations == 0 ? build :
+                            new RemoveDependency(GROUP_ID, ARTIFACT_ID, null).getVisitor().visitNonNull(build, ctx);
                 }
                 Tree t = build;
-                if (change.raiseMicrometerCore) {
+                if (repository.plan().micrometerCoreRaises.contains(gradleBuild.path)) {
                     t = new GradleDeclarations(MICROMETER_GROUP_ID, MICROMETER_CORE, null, null, MICROMETER_VERSION)
                             .visitNonNull(t, ctx);
+                }
+                Change change = repository.plan().changes.get(gradleBuild.path);
+                if (gradleBuild.newRelicDeclarations == 0 || change == null || change.otlpVersion == null) {
+                    return t;
                 }
                 t = new GradleDeclarations(GROUP_ID, ARTIFACT_ID, MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, change.otlpVersion)
                         .visitNonNull(t, ctx);
@@ -294,30 +297,89 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
     }
 
     /**
-     * Gives each New Relic registry dependency the OTLP registry's version, or takes the version off where a BOM
-     * manages the OTLP registry.
+     * Sets the {@code micrometer.version} property of a pom. Unlike {@code AddProperty}, it never moves the property
+     * to a parent, and it keeps the pom's model as it was where the pom can't be resolved again on its own, such as
+     * a module whose parent is outside the repository and that depends on another module in it.
      */
-    private static class NewRelicVersion extends MavenIsoVisitor<ExecutionContext> {
-        private final @Nullable String version;
-
-        NewRelicVersion(@Nullable String version) {
-            this.version = version;
+    private static class MicrometerVersionProperty extends MavenIsoVisitor<ExecutionContext> {
+        @Override
+        public Xml.Document visitDocument(Xml.Document document, ExecutionContext ctx) {
+            Xml.Document d = super.visitDocument(document, ctx);
+            Xml.Tag root = d.getRoot();
+            Optional<Xml.Tag> properties = root.getChild("properties");
+            if (!properties.isPresent()) {
+                Xml.Tag tag = Xml.Tag.build("<properties>\n<" + MICROMETER_VERSION_PROPERTY + ">" + MICROMETER_VERSION +
+                                            "</" + MICROMETER_VERSION_PROPERTY + ">\n</properties>");
+                d = (Xml.Document) new AddToTagVisitor<ExecutionContext>(root, tag, new MavenTagInsertionComparator(root.getChildren()))
+                        .visitNonNull(d, ctx);
+            } else if (!properties.get().getChild(MICROMETER_VERSION_PROPERTY).isPresent()) {
+                Xml.Tag tag = Xml.Tag.build("<" + MICROMETER_VERSION_PROPERTY + ">" + MICROMETER_VERSION +
+                                            "</" + MICROMETER_VERSION_PROPERTY + ">");
+                d = (Xml.Document) new AddToTagVisitor<ExecutionContext>(properties.get(), tag, new TagNameComparator())
+                        .visitNonNull(d, ctx);
+            }
+            if (d == document) {
+                return d;
+            }
+            // Updating the model also gives the pom's modules the new property when they're resolved again, even
+            // where the pom itself can't be, which only leaves a warning in it and the model as it was
+            Xml.Document updated = (Xml.Document) new UpdateMavenModel<ExecutionContext>().visitNonNull(d, ctx);
+            return updated.getMarkers().findFirst(MavenResolutionResult.class).orElse(null) ==
+                   d.getMarkers().findFirst(MavenResolutionResult.class).orElse(null) ? d : updated;
         }
 
         @Override
         public Xml.Tag visitTag(Xml.Tag tag, ExecutionContext ctx) {
-            if (!isDependencyTag(GROUP_ID, ARTIFACT_ID) && !isManagedDependencyTag(GROUP_ID, ARTIFACT_ID)) {
+            if (isPropertyTag() && MICROMETER_VERSION_PROPERTY.equals(tag.getName()) &&
+                !MICROMETER_VERSION.equals(tag.getValue().orElse(null))) {
+                return (Xml.Tag) new ChangeTagValueVisitor<ExecutionContext>(tag, MICROMETER_VERSION)
+                        .visitNonNull(tag, ctx, getCursor().getParentOrThrow());
+            }
+            return super.visitTag(tag, ctx);
+        }
+    }
+
+    /**
+     * Gives each New Relic registry dependency the OTLP registry's version, or takes the version off where a BOM
+     * manages the OTLP registry. A dependency without a version gets one where what managed the New Relic registry's
+     * version is outside the repository, since that won't manage the OTLP registry.
+     */
+    private static class NewRelicVersion extends MavenIsoVisitor<ExecutionContext> {
+        private final @Nullable String version;
+        private final boolean declareVersion;
+
+        NewRelicVersion(@Nullable String version, boolean declareVersion) {
+            this.version = version;
+            this.declareVersion = declareVersion;
+        }
+
+        @Override
+        public Xml.Tag visitTag(Xml.Tag tag, ExecutionContext ctx) {
+            boolean dependency = isDependencyTag(GROUP_ID, ARTIFACT_ID);
+            if (!dependency && !isManagedDependencyTag(GROUP_ID, ARTIFACT_ID)) {
                 return super.visitTag(tag, ctx);
             }
             Optional<Xml.Tag> versionTag = tag.getChild("version");
             if (!versionTag.isPresent()) {
-                return tag;
+                return dependency && declareVersion && version != null ? withVersionAfterArtifactId(tag, version) : tag;
             }
             if (version == null) {
                 return (Xml.Tag) new RemoveContentVisitor<ExecutionContext>(versionTag.get(), false, true)
                         .visitNonNull(tag, ctx, getCursor().getParentOrThrow());
             }
             return tag.withChildValue("version", version);
+        }
+
+        private static Xml.Tag withVersionAfterArtifactId(Xml.Tag tag, String version) {
+            List<Content> content = tag.getContent() == null ? new ArrayList<>() : new ArrayList<>(tag.getContent());
+            for (int i = 0; i < content.size(); i++) {
+                if (content.get(i) instanceof Xml.Tag && "artifactId".equals(((Xml.Tag) content.get(i)).getName())) {
+                    content.add(i + 1, Xml.Tag.build("<version>" + version + "</version>")
+                            .withPrefix(((Xml.Tag) content.get(i)).getPrefix()));
+                    return tag.withContent(content);
+                }
+            }
+            return tag;
         }
     }
 
