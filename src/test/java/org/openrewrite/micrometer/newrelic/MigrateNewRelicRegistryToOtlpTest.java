@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.openrewrite.DocumentExample;
 import org.openrewrite.InMemoryExecutionContext;
 import org.openrewrite.java.JavaParser;
+import org.openrewrite.kotlin.KotlinParser;
 import org.openrewrite.test.RecipeSpec;
 import org.openrewrite.test.RewriteTest;
 
@@ -30,6 +31,8 @@ import static org.openrewrite.gradle.toolingapi.Assertions.withToolingApi;
 import static org.openrewrite.java.Assertions.mavenProject;
 import static org.openrewrite.java.Assertions.srcMainJava;
 import static org.openrewrite.java.Assertions.java;
+import static org.openrewrite.kotlin.Assertions.kotlin;
+import static org.openrewrite.kotlin.Assertions.srcMainKotlin;
 import static org.openrewrite.maven.Assertions.pomXml;
 import static org.openrewrite.properties.Assertions.properties;
 import static org.openrewrite.test.SourceSpecs.other;
@@ -2259,6 +2262,55 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
             other("object Metrics", spec -> spec.path("src/main/scala/com/example/Metrics.scala")),
             //language=xml
             pomXml(PLAIN_POM_BEFORE)
+          )
+        );
+    }
+
+    @Test
+    void kotlinSourceUsingTheRegistryThroughAStarImportLeavesTheRepositoryAlone() {
+        rewriteRun(
+          spec -> spec.parser(KotlinParser.builder()
+            .classpathFromResources(new InMemoryExecutionContext(),
+              "micrometer-registry-new-relic-0.10", "telemetry-core", "micrometer-core-1.11",
+              "micrometer-commons-1.11", "micrometer-observation-1.11")),
+          mavenProject("app",
+            srcMainKotlin(
+              //language=kotlin
+              kotlin(
+                """
+                  import com.newrelic.telemetry.micrometer.*
+
+                  fun registry(config: NewRelicRegistryConfig): NewRelicRegistry = NewRelicRegistry.builder(config).build()
+                  """,
+                spec -> spec.after(actual -> {
+                    assertThat(actual).contains("Not migrated to the OTLP registry: the migration rewrites Java sources only");
+                    return actual;
+                })
+              )
+            ),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                            <version>1.14.5</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
           )
         );
     }
