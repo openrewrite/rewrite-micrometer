@@ -2264,6 +2264,141 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
     }
 
     @Test
+    void springBoot23PrometheusClientFollowsMicrometer() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.3.4.RELEASE</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.6.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """,
+              // Spring Boot 2.3 doesn't manage simpleclient, so the Prometheus registry brings the one it needs
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.3.4.RELEASE</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <micrometer.version>1.12.13</micrometer.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void gradleSpringBoot23PrometheusClientFollowsMicrometer() {
+        rewriteRun(
+          spec -> spec.beforeRecipe(withToolingApi()),
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=groovy
+            buildGradle(
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:2.3.12.RELEASE'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'io.micrometer:micrometer-registry-prometheus'
+                    implementation 'com.newrelic.telemetry:micrometer-registry-new-relic:0.10.0'
+                }
+                """,
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:2.3.12.RELEASE'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'io.micrometer:micrometer-registry-prometheus'
+                    implementation 'io.micrometer:micrometer-registry-otlp:1.12.13'
+                }
+                """
+            ),
+            properties(
+              null,
+              """
+                micrometer.version=1.12.13
+                """,
+              spec -> spec.path("gradle.properties")
+            )
+          )
+        );
+    }
+
+    @Test
     void gradleSpringBoot25PrometheusRegistryGetsThePrometheusClientMicrometer112Needs() {
         rewriteRun(
           spec -> spec.beforeRecipe(withToolingApi()),

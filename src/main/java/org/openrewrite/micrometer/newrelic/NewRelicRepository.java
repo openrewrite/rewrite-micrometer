@@ -389,6 +389,7 @@ final class NewRelicRepository {
      * Spring Boot 2.5 and older manage one without the exemplars it uses.
      */
     static final String PROMETHEUS_CLIENT_VERSION = "0.16.0";
+    private static final String PROMETHEUS_GROUP_ID = "io.prometheus";
 
     /**
      * Micrometer's artifacts that {@code micrometer-core} brings itself, so that they follow it where nothing else
@@ -447,8 +448,9 @@ final class NewRelicRepository {
         final Set<String> pinnedMicrometerArtifacts = new HashSet<>();
 
         /**
-         * The Prometheus client of a module with Micrometer's Prometheus registry, and the property of Spring Boot's
-         * dependency management that sets it.
+         * The Prometheus client of a module with Micrometer's Prometheus registry where something other than that
+         * registry sets its version, such as Spring Boot 2.5's dependency management, and the property of Spring
+         * Boot's dependency management that sets it. A client only the registry brings follows Micrometer.
          */
         final @Nullable String prometheusClientVersion;
         final @Nullable String prometheusClientProperty;
@@ -520,13 +522,19 @@ final class NewRelicRepository {
                         !OTLP_ARTIFACT_ID.equals(dependency.getArtifactId())) {
                         micrometerArtifacts.putIfAbsent(dependency.getArtifactId(), dependency.getVersion());
                         prometheusRegistry |= PROMETHEUS_REGISTRY.equals(dependency.getArtifactId());
-                    } else if ("io.prometheus".equals(dependency.getGroupId()) && "simpleclient".equals(dependency.getArtifactId()) &&
+                    } else if (PROMETHEUS_GROUP_ID.equals(dependency.getGroupId()) && "simpleclient".equals(dependency.getArtifactId()) &&
                                prometheusClient == null) {
                         prometheusClient = dependency.getVersion();
                     }
                 }
             }
-            this.prometheusClientVersion = prometheusRegistry ? prometheusClient : null;
+            // Managed, or declared nearer than the registry declares it
+            boolean prometheusClientSet = pom.getManagedVersion(PROMETHEUS_GROUP_ID, "simpleclient", null, null) != null;
+            for (Dependency requested : pom.getRequestedDependencies()) {
+                prometheusClientSet |= PROMETHEUS_GROUP_ID.equals(requested.getGroupId()) &&
+                                       requested.getArtifactId().startsWith("simpleclient");
+            }
+            this.prometheusClientVersion = prometheusRegistry && prometheusClientSet ? prometheusClient : null;
             boolean bootOtlp = false;
             for (Scope scope : new Scope[]{Scope.Compile, Scope.Runtime}) {
                 for (ResolvedDependency actuator : result.findDependencies(SPRING_BOOT_GROUP_ID, ACTUATOR_AUTOCONFIGURE, scope)) {
@@ -759,7 +767,7 @@ final class NewRelicRepository {
                 }
                 ResolvedDependency actuator = configuration.findResolvedDependency(SPRING_BOOT_GROUP_ID, ACTUATOR_AUTOCONFIGURE);
                 bootOtlp |= actuator != null && !isOlder(actuator.getVersion(), "3.0.0");
-                ResolvedDependency client = configuration.findResolvedDependency("io.prometheus", "simpleclient");
+                ResolvedDependency client = configuration.findResolvedDependency(PROMETHEUS_GROUP_ID, "simpleclient");
                 if (client != null && prometheusClient == null) {
                     prometheusClient = client.getVersion();
                 }
@@ -775,13 +783,18 @@ final class NewRelicRepository {
             this.micrometerVersion = micrometer;
             this.springBootVersion = springBoot;
             this.bootConfiguresOtlp = bootOtlp;
-            this.prometheusClientVersion = prometheusRegistry ? prometheusClient : null;
 
             boolean dependencyManagement = false;
             for (GradlePluginDescriptor plugin : project.getPlugins()) {
                 dependencyManagement |= SPRING_DEPENDENCY_MANAGEMENT.equals(plugin.getId());
             }
             this.appliesDependencyManagement = dependencyManagement;
+            // Gradle takes the highest version of the client that anything asks for, so the client follows
+            // Micrometer's Prometheus registry unless Spring's dependency management sets it, as it does from
+            // Spring Boot 2.5 on
+            boolean prometheusClientManaged = dependencyManagement &&
+                                              !(springBoot != null && springBoot.startsWith("2.") && isOlder(springBoot, "2.5.0"));
+            this.prometheusClientVersion = prometheusRegistry && prometheusClientManaged ? prometheusClient : null;
         }
 
         private void noteMicrometerVersionExtra(@Nullable Expression value) {

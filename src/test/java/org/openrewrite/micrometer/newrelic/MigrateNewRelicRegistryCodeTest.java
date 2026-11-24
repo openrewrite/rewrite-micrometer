@@ -564,6 +564,73 @@ class MigrateNewRelicRegistryCodeTest implements RewriteTest {
     }
 
     @Test
+    void oneLineMethodsStayTogether() {
+        rewriteRun(
+          pomXml(POM),
+          //language=java
+          java(
+            """
+              import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+
+              import java.time.Duration;
+
+              class Config {
+                  NewRelicRegistryConfig config(String licenseKey) {
+                      return new NewRelicRegistryConfig() {
+                          @Override public String get(String key) { return null; }
+                          @Override public String apiKey()        { return licenseKey; }
+                          @Override public Duration step()        { return Duration.ofSeconds(30); }
+                      };
+                  }
+              }
+              """,
+            """
+              import io.micrometer.registry.otlp.AggregationTemporality;
+              import io.micrometer.registry.otlp.OtlpConfig;
+
+              import java.time.Duration;
+              import java.util.Collections;
+              import java.util.HashMap;
+              import java.util.Map;
+
+              class Config {
+                  OtlpConfig config(String licenseKey) {
+                      return new OtlpConfig() {
+                          @Override public String get(String key) { return null; }
+                          public String apiKey()        { return licenseKey; }
+                          @Override public Duration step()        { return Duration.ofSeconds(30); }
+
+                          @Override
+                          public String url() {
+                              return "https://otlp.nr-data.net:4318/v1/metrics";
+                          }
+
+                          @Override
+                          public Map<String, String> headers() {
+                              // New Relic's OTLP endpoint takes a license key, not an Insert API key
+                              return Collections.singletonMap("api-key", apiKey());
+                          }
+
+                          @Override
+                          public AggregationTemporality aggregationTemporality() {
+                              return AggregationTemporality.DELTA;
+                          }
+
+                          @Override
+                          public Map<String, String> resourceAttributes() {
+                              Map<String, String> attributes = new HashMap<>(OtlpConfig.super.resourceAttributes());
+                              attributes.put("instrumentation.provider", "micrometer");
+                              return attributes;
+                          }
+                      };
+                  }
+              }
+              """
+          )
+        );
+    }
+
+    @Test
     void noChangeWithoutNewRelic() {
         rewriteRun(
           pomXml(POM),

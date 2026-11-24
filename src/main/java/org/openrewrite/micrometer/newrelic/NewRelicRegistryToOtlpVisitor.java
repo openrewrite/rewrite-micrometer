@@ -286,9 +286,48 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
             J.MethodDeclaration m = super.visitMethodDeclaration(method, ctx);
             if (CONFIG_ONLY_METHODS.contains(m.getSimpleName()) && hasNoParameters(m) &&
                 isConfigurationBody(getCursor().getParentTreeCursor())) {
-                m = (J.MethodDeclaration) new RemoveAnnotationVisitor(OVERRIDE).visitNonNull(m, ctx, getCursor().getParentOrThrow());
+                m = withoutOverride(m);
             }
             return m;
+        }
+
+        /**
+         * Removes {@code @Override} and leaves the rest of the declaration where it was. {@link RemoveAnnotationVisitor}
+         * would also put blank lines around the method, which splits up a configuration of one-line methods.
+         */
+        private static J.MethodDeclaration withoutOverride(J.MethodDeclaration m) {
+            List<J.Annotation> annotations = m.getLeadingAnnotations();
+            J.Annotation override = null;
+            for (J.Annotation annotation : annotations) {
+                if (OVERRIDE.matches(annotation)) {
+                    override = annotation;
+                    break;
+                }
+            }
+            if (override == null) {
+                return m;
+            }
+            J.Annotation removed = override;
+            m = m.withLeadingAnnotations(ListUtils.map(annotations, a -> a == removed ? null : a));
+            if (annotations.get(0) != removed) {
+                return m;
+            }
+            // What followed the annotation takes its place
+            Space prefix = removed.getPrefix();
+            if (!m.getLeadingAnnotations().isEmpty()) {
+                return m.withLeadingAnnotations(ListUtils.mapFirst(m.getLeadingAnnotations(), a -> a.withPrefix(prefix)));
+            }
+            if (!m.getModifiers().isEmpty()) {
+                return m.withModifiers(ListUtils.mapFirst(m.getModifiers(), mod -> mod.withPrefix(prefix)));
+            }
+            J.TypeParameters typeParameters = m.getPadding().getTypeParameters();
+            if (typeParameters != null) {
+                return m.getPadding().withTypeParameters(typeParameters.withPrefix(prefix));
+            }
+            if (m.getReturnTypeExpression() != null) {
+                return m.withReturnTypeExpression(m.getReturnTypeExpression().withPrefix(prefix));
+            }
+            return m.withName(m.getName().withPrefix(prefix));
         }
 
         @Override
