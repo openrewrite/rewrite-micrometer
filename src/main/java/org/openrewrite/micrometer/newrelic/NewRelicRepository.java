@@ -370,6 +370,21 @@ final class NewRelicRepository {
     }
 
     /**
+     * Micrometer's artifacts a build file declares in a version of its own that is older than the one the migration
+     * raises Micrometer to.
+     */
+    private static Set<String> olderPinnedArtifacts(Set<String> pinned, Map<String, String> resolved) {
+        Set<String> older = new TreeSet<>();
+        for (String artifactId : pinned) {
+            String version = resolved.get(artifactId);
+            if (version != null && isOlder(version, MICROMETER_VERSION)) {
+                older.add(artifactId);
+            }
+        }
+        return older;
+    }
+
+    /**
      * The Prometheus client {@code micrometer-registry-prometheus} {@value #MICROMETER_VERSION} is built against.
      * Spring Boot 2.5 and older manage one without the exemplars it uses.
      */
@@ -579,7 +594,8 @@ final class NewRelicRepository {
                 }
                 boolean followsCore = BROUGHT_BY_MICROMETER_CORE.contains(artifactId) &&
                                       !managedMicrometerArtifacts.contains(artifactId);
-                boolean stays = pinnedMicrometerArtifacts.contains(artifactId) || (throughProperty ?
+                // One the pom declares in a version of its own gets the newer version there
+                boolean stays = !pinnedMicrometerArtifacts.contains(artifactId) && (throughProperty ?
                         !micrometerArtifactsFollowingProperty.contains(artifactId) && !followsCore :
                         !followsCore);
                 if (stays) {
@@ -785,10 +801,10 @@ final class NewRelicRepository {
         String laggingMicrometerArtifact(boolean throughProperty) {
             for (Map.Entry<String, String> artifact : micrometerArtifacts.entrySet()) {
                 String artifactId = artifact.getKey();
-                // Gradle takes the highest version each artifact is asked for, so those micrometer-core brings follow it
-                if (isOlder(artifact.getValue(), MICROMETER_VERSION) &&
-                    (pinnedMicrometerArtifacts.contains(artifactId) ||
-                     !throughProperty && !BROUGHT_BY_MICROMETER_CORE.contains(artifactId))) {
+                // Gradle takes the highest version each artifact is asked for, so those micrometer-core brings follow
+                // it, and one the build file declares in a version of its own gets the newer version there
+                if (isOlder(artifact.getValue(), MICROMETER_VERSION) && !pinnedMicrometerArtifacts.contains(artifactId) &&
+                    !throughProperty && !BROUGHT_BY_MICROMETER_CORE.contains(artifactId)) {
                     return MICROMETER_GROUP_ID + ":" + artifactId + " " + artifact.getValue();
                 }
             }
@@ -848,9 +864,10 @@ final class NewRelicRepository {
         final Map<Path, Change> changes = new HashMap<>();
 
         /**
-         * The poms and Gradle build files whose own {@code micrometer-core} declaration gets the newer version.
+         * The poms and Gradle build files whose own declarations of Micrometer's artifacts, such as
+         * {@code micrometer-core}, get the newer version.
          */
-        final Set<Path> micrometerCoreRaises = new LinkedHashSet<>();
+        final Map<Path, Set<String>> micrometerRaises = new LinkedHashMap<>();
 
         /**
          * The poms that get properties Spring Boot's dependency management reads, such as {@code micrometer.version},
@@ -974,8 +991,9 @@ final class NewRelicRepository {
                         Map<String, String> properties = pomProperties.computeIfAbsent(target.path, p -> new TreeMap<>());
                         properties.put(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION);
                         if (module.declaresMicrometerCoreVersion && !module.micrometerCoreVersionFollowsProperty) {
-                            micrometerCoreRaises.add(module.path);
+                            raise(module.path, MICROMETER_CORE);
                         }
+                        raise(module.path, olderPinnedArtifacts(module.pinnedMicrometerArtifacts, module.micrometerArtifacts));
                         if (module.prometheusClientVersion != null &&
                             isOlder(module.prometheusClientVersion, PROMETHEUS_CLIENT_VERSION)) {
                             if (module.prometheusClientProperty == null) {
@@ -988,10 +1006,12 @@ final class NewRelicRepository {
                         // micrometer-bom since 1.9 manages the OTLP registry
                         otlpVersion = module.importsMicrometerBom ? null : MICROMETER_VERSION;
                     } else if (module.declaresMicrometerCoreVersion) {
-                        micrometerCoreRaises.add(module.path);
+                        raise(module.path, MICROMETER_CORE);
+                        raise(module.path, olderPinnedArtifacts(module.pinnedMicrometerArtifacts, module.micrometerArtifacts));
                         otlpVersion = MICROMETER_VERSION;
                     } else if (!module.micrometerCoreManaged && !module.otherDependenciesBringMicrometerCore) {
                         // The OTLP registry brings Micrometer in its own version, nearer than any other dependency
+                        raise(module.path, olderPinnedArtifacts(module.pinnedMicrometerArtifacts, module.micrometerArtifacts));
                         otlpVersion = MICROMETER_VERSION;
                     } else {
                         block("`" + module.path + "` resolves Micrometer " + micrometer + ", and has neither a `" +
@@ -1009,6 +1029,16 @@ final class NewRelicRepository {
                 // A parent that manages the registry for its modules gets the version they need
                 changes.put(module.path, new Change(highest == null ? MICROMETER_VERSION : highest,
                         module.requestsNewRelic && !managedByItselfOrAncestor(module, modules)));
+            }
+        }
+
+        private void raise(Path build, String artifactId) {
+            micrometerRaises.computeIfAbsent(build, b -> new TreeSet<>()).add(artifactId);
+        }
+
+        private void raise(Path build, Set<String> artifactIds) {
+            for (String artifactId : artifactIds) {
+                raise(build, artifactId);
             }
         }
 
@@ -1135,8 +1165,9 @@ final class NewRelicRepository {
                           MICROMETER_VERSION);
                     continue;
                 }
+                raise(build.path, olderPinnedArtifacts(build.pinnedMicrometerArtifacts, build.micrometerArtifacts));
                 if (build.declaresMicrometerCoreVersion) {
-                    micrometerCoreRaises.add(build.path);
+                    raise(build.path, MICROMETER_CORE);
                 } else if (throughProperty) {
                     Map<String, String> properties = gradleProperties.computeIfAbsent(
                             rootDirectory(build.path, repository.settingsDirectories), d -> new TreeMap<>());

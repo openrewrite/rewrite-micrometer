@@ -2131,15 +2131,10 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
     }
 
     @Test
-    void micrometerArtifactInAVersionOfItsOwnLeavesTheRepositoryAlone() {
+    void micrometerArtifactInAVersionOfItsOwnIsRaisedToo() {
         rewriteRun(
           mavenProject("app",
-            srcMainJava(java(REGISTRY_BEFORE, spec -> spec.after(actual -> {
-                assertThat(actual).contains(
-                  "Not migrated to the OTLP registry: `app/pom.xml` resolves io.micrometer:micrometer-registry-prometheus 1.7.4, " +
-                  "which would stay behind Micrometer 1.12.13");
-                return actual;
-            }))),
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
             //language=xml
             pomXml(
               """
@@ -2161,7 +2156,88 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
                         <dependency>
                             <groupId>io.micrometer</groupId>
                             <artifactId>micrometer-registry-prometheus</artifactId>
-                            <version>1.7.4</version>
+                            <version>1.8.3</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """,
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.5.5</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <micrometer.version>1.12.13</micrometer.version>
+                        <prometheus-pushgateway.version>0.16.0</prometheus-pushgateway.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void micrometerArtifactManagedInAVersionOfItsOwnLeavesTheRepositoryAlone() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, spec -> spec.after(actual -> {
+                assertThat(actual).contains(
+                  "Not migrated to the OTLP registry: `app/pom.xml` resolves io.micrometer:micrometer-registry-prometheus 1.9.0, " +
+                  "which would stay behind Micrometer 1.12.13");
+                return actual;
+            }))),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencyManagement>
+                        <dependencies>
+                            <dependency>
+                                <groupId>io.micrometer</groupId>
+                                <artifactId>micrometer-registry-prometheus</artifactId>
+                                <version>1.9.0</version>
+                            </dependency>
+                        </dependencies>
+                    </dependencyManagement>
+                    <dependencies>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                            <version>1.9.0</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
                         </dependency>
                         <dependency>
                             <groupId>com.newrelic.telemetry</groupId>

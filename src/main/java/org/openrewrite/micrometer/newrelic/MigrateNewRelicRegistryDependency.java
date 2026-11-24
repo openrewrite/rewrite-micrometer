@@ -48,6 +48,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static java.util.Collections.emptyList;
+import static java.util.Collections.emptySet;
 import static java.util.Collections.singletonList;
 import static org.openrewrite.micrometer.newrelic.NewRelicRepository.*;
 import static org.openrewrite.micrometer.newrelic.NewRelicTypes.ARTIFACT_ID;
@@ -70,6 +71,7 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                          "A project on Micrometer older than 1.11, whose `OtlpConfig` can't send New Relic's `api-key` header, " +
                          "gets Micrometer " + MICROMETER_VERSION + " through the `micrometer.version` property Spring Boot's dependency management reads, " +
                          "set where the project's modules share it or where the Gradle build already sets it, or through its own `micrometer-core` declaration. " +
+                         "A Micrometer artifact a build file declares in a version of its own is raised with it. " +
                          "Where Spring Boot 2 manages a Prometheus client older than Micrometer's Prometheus registry then needs, that client is raised too. " +
                          "A project with another Micrometer artifact the raise would leave behind, or a Gradle build that pins versions with " +
                          "`enforcedPlatform`, `strictly` or `force`, is left as it is. " +
@@ -171,8 +173,8 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                     if (plan.pomProperties.containsKey(module.path)) {
                         t = new PomProperties(plan.pomProperties.get(module.path)).visitNonNull(t, ctx);
                     }
-                    if (plan.micrometerCoreRaises.contains(module.path)) {
-                        t = new ChangeDependencyGroupIdAndArtifactId(MICROMETER_GROUP_ID, MICROMETER_CORE,
+                    for (String artifactId : plan.micrometerRaises.getOrDefault(module.path, emptySet())) {
+                        t = new ChangeDependencyGroupIdAndArtifactId(MICROMETER_GROUP_ID, artifactId,
                                 null, null, MICROMETER_VERSION, null)
                                 .getVisitor().visitNonNull(t, ctx);
                     }
@@ -213,8 +215,8 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 if (repository.plan().micrometerVersionExtraRaises.contains(gradleBuild.path)) {
                     t = new MicrometerVersionExtra().visitNonNull(t, ctx);
                 }
-                if (repository.plan().micrometerCoreRaises.contains(gradleBuild.path)) {
-                    t = new GradleDeclarations(MICROMETER_GROUP_ID, MICROMETER_CORE, null, null, MICROMETER_VERSION)
+                for (String artifactId : repository.plan().micrometerRaises.getOrDefault(gradleBuild.path, emptySet())) {
+                    t = new GradleDeclarations(MICROMETER_GROUP_ID, artifactId, null, null, MICROMETER_VERSION)
                             .visitNonNull(t, ctx);
                 }
                 Change change = repository.plan().changes.get(gradleBuild.path);
