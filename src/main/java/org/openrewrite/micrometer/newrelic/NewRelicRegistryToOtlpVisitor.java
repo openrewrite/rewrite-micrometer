@@ -66,7 +66,54 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
         for (String[] typeChange : TYPE_CHANGES) {
             c = (J.CompilationUnit) new ChangeType(typeChange[0], typeChange[1], false).getVisitor().visitNonNull(c, ctx);
         }
+        c = (J.CompilationUnit) new TypeNameInString().visitNonNull(c, ctx);
+        c = (J.CompilationUnit) new BeanReturnType().visitNonNull(c, ctx);
         return (J.CompilationUnit) new ConfigurationToOtlpConfig(configurations, invokedConfigMethods).visitNonNull(c, ctx);
+    }
+
+    /**
+     * Declares each {@code @Bean} method that returns the registry as returning {@code OtlpMeterRegistry}, where it
+     * declared a supertype such as {@code MeterRegistry}. Spring Boot 3 sets up an OTLP registry of its own unless a
+     * bean has that type, and it reads the type a {@code @Bean} method declares.
+     */
+    private static class BeanReturnType extends JavaIsoVisitor<ExecutionContext> {
+        @Override
+        public J.MethodDeclaration visitMethodDeclaration(J.MethodDeclaration method, ExecutionContext ctx) {
+            J.MethodDeclaration m = super.visitMethodDeclaration(method, ctx);
+            TypeTree returnType = m.getReturnTypeExpression();
+            if (returnType == null || TypeUtils.isOfClassType(returnType.getType(), OTLP_METER_REGISTRY) ||
+                !RegistryBuilderChain.isBean(m) ||
+                !RegistryBuilderChain.returnsOnly(m, t -> TypeUtils.isOfClassType(t, OTLP_METER_REGISTRY))) {
+                return m;
+            }
+            Expression returned = RegistryBuilderChain.returns(m).get(0).getExpression();
+            JavaType otlp = returned == null ? null : returned.getType();
+            JavaType.FullyQualified declared = TypeUtils.asFullyQualified(returnType.getType());
+            if (declared != null) {
+                maybeRemoveImport(declared.getFullyQualifiedName());
+            }
+            maybeAddImport(OTLP_METER_REGISTRY);
+            J.Identifier otlpType = new J.Identifier(Tree.randomId(), returnType.getPrefix(), Markers.EMPTY,
+                    Collections.emptyList(), "OtlpMeterRegistry", otlp, null);
+            JavaType.Method type = m.getMethodType() == null ? null : m.getMethodType().withReturnType(otlp);
+            return m.withReturnTypeExpression(otlpType).withMethodType(type).withName(m.getName().withType(type));
+        }
+    }
+
+    /**
+     * Renames the registry's types in strings, such as {@code @ConditionalOnClass(name = ...)}, which would otherwise
+     * name a class the migration takes off the classpath.
+     */
+    private static class TypeNameInString extends JavaIsoVisitor<ExecutionContext> {
+        @Override
+        public J.Literal visitLiteral(J.Literal literal, ExecutionContext ctx) {
+            String otlp = literal.getValue() instanceof String ? otlpTypeNamed((String) literal.getValue()) : null;
+            if (otlp == null || literal.getValueSource() == null) {
+                return literal;
+            }
+            return literal.withValue(otlp)
+                    .withValueSource(literal.getValueSource().replace((String) literal.getValue(), otlp));
+        }
     }
 
     /**
@@ -262,6 +309,9 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
                     }
                 }
             }
+            // The methods without parameters the configuration has, including the accessors of a record's components
+            Set<String> declared = new HashSet<>(methods.keySet());
+            declared.addAll(recordComponents(getCursor().getParentTreeCursor().getValue()));
 
             // Audit mode and the kind of key have no counterpart, so a constant answer nothing calls is dropped
             b = b.withStatements(ListUtils.map(b.getStatements(), s -> {
@@ -281,7 +331,7 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
             boolean readsProperties = getLiteral == null || getLiteral.getValue() != null;
 
             StringBuilder code = new StringBuilder();
-            if (readsProperties && !methods.containsKey("prefix")) {
+            if (readsProperties && !declared.contains("prefix")) {
                 // Keeps the property names the configuration was read from
                 code.append("@Override\npublic String prefix() {\nreturn \"newrelic\";\n}\n\n");
             }
@@ -292,10 +342,10 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
             if (uriLiteral != null && uriLiteral.getValue() instanceof String &&
                 otlpEndpointFor((String) uriLiteral.getValue()) != null) {
                 code.append("return \"").append(otlpEndpointFor((String) uriLiteral.getValue())).append("\";\n");
-            } else if (uri == null && !readsProperties || uriLiteral != null && uriLiteral.getValue() == null) {
+            } else if (!declared.contains("uri") && !readsProperties || uriLiteral != null && uriLiteral.getValue() == null) {
                 code.append("return \"" + US_OTLP_ENDPOINT + "\";\n");
             } else {
-                code.append("String metricApiUri = ").append(uri == null ? "get(prefix() + \".uri\")" : "uri()").append(";\n")
+                code.append("String metricApiUri = ").append(declared.contains("uri") ? "uri()" : "get(prefix() + \".uri\")").append(";\n")
                         .append("if (metricApiUri != null && metricApiUri.contains(\"metric-api.eu.\")) {\n")
                         .append("return \"" + EU_OTLP_ENDPOINT + "\";\n}\n")
                         .append("if (metricApiUri != null && metricApiUri.contains(\"gov-metric-api.\")) {\n")
@@ -309,7 +359,7 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
             code.append("@Override\npublic Map<String, String> headers() {\n");
             boolean licenseKey = useLicenseKeyLiteral != null && Boolean.TRUE.equals(useLicenseKeyLiteral.getValue());
             code.append("return Collections.singletonMap(\"api-key\", ")
-                    .append(methods.containsKey("apiKey") ? "apiKey()" : "get(prefix() + \".apiKey\")")
+                    .append(declared.contains("apiKey") ? "apiKey()" : "get(prefix() + \".apiKey\")")
                     .append(");\n}\n\n");
 
             code.append("@Override\npublic AggregationTemporality aggregationTemporality() {\n")
@@ -322,7 +372,7 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
             J.Literal serviceNameLiteral = serviceName == null ? null : singleReturnLiteral(serviceName);
             if (serviceNameLiteral != null && serviceNameLiteral.getValue() != null) {
                 code.append("attributes.put(\"service.name\", serviceName());\n");
-            } else if (serviceName != null && serviceNameLiteral == null) {
+            } else if (declared.contains("serviceName") && serviceNameLiteral == null) {
                 code.append("String serviceName = serviceName();\n")
                         .append("if (serviceName != null) {\n")
                         .append("attributes.put(\"service.name\", serviceName);\n}\n");
@@ -360,6 +410,23 @@ class NewRelicRegistryToOtlpVisitor extends JavaIsoVisitor<ExecutionContext> {
             maybeAddImport("java.util.HashMap");
             maybeAddImport("java.util.Map");
             return b;
+        }
+
+        /**
+         * The names of a record's components, whose accessors answer the configuration's methods of those names.
+         */
+        private static Set<String> recordComponents(Object owner) {
+            Set<String> names = new HashSet<>();
+            if (owner instanceof J.ClassDeclaration && ((J.ClassDeclaration) owner).getPrimaryConstructor() != null) {
+                for (Statement component : ((J.ClassDeclaration) owner).getPrimaryConstructor()) {
+                    if (component instanceof J.VariableDeclarations) {
+                        for (J.VariableDeclarations.NamedVariable variable : ((J.VariableDeclarations) component).getVariables()) {
+                            names.add(variable.getSimpleName());
+                        }
+                    }
+                }
+            }
+            return names;
         }
 
         /**

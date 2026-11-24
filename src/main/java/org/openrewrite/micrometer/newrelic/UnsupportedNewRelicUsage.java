@@ -41,6 +41,8 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
 
     private static final String STEP_METER_REGISTRY = "io.micrometer.core.instrument.step.StepMeterRegistry";
     private static final String USED_AS_STEP_METER_REGISTRY = "the registry is used as a `StepMeterRegistry`, which `OtlpMeterRegistry` isn't";
+    private static final String STEP_REGISTRY_CONFIG = "io.micrometer.core.instrument.step.StepRegistryConfig";
+    private static final String USED_AS_STEP_REGISTRY_CONFIG = "the configuration is used as a `StepRegistryConfig`, which `OtlpConfig` isn't";
 
     /**
      * Methods a configuration that extends another class must not inherit from it, since the migration reads or
@@ -55,12 +57,14 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     }
 
     /**
-     * Whether a source file refers to New Relic's registry or the Telemetry SDK under it.
+     * Whether a source file refers to New Relic's registry or the Telemetry SDK under it, or to a class that
+     * implements the registry's configuration.
      */
     static boolean usesNewRelic(JavaSourceFile sourceFile) {
         for (JavaType type : sourceFile.getTypesInUse().getTypesInUse()) {
             if (type instanceof JavaType.FullyQualified &&
-                isNewRelicTypeName(((JavaType.FullyQualified) type).getFullyQualifiedName())) {
+                (isNewRelicTypeName(((JavaType.FullyQualified) type).getFullyQualifiedName()) ||
+                 isAssignableToRegistryConfig(type))) {
                 return true;
             }
         }
@@ -103,6 +107,12 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     private final Set<UUID> migratableChainMembers = new HashSet<>();
 
     /**
+     * Whether a registry is built anywhere but in a {@code @Bean} method that returns it, where Spring Boot 3 doesn't
+     * see it as the OTLP registry it would otherwise set up itself.
+     */
+    boolean registryOutsideBean;
+
+    /**
      * Whether this visitor found anything that stops the migration, which a source file it already marked in an
      * earlier cycle doesn't show by changing.
      */
@@ -136,6 +146,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
             @Override
             public J.MethodInvocation visitMethodInvocation(J.MethodInvocation method, Set<UUID> members) {
                 RegistryBuilderChain chain = RegistryBuilderChain.of(method);
+                if (chain != null && chain.isSupported() && !RegistryBuilderChain.isReturnedFromBean(getCursor())) {
+                    registryOutsideBean = true;
+                }
                 if (chain != null && chain.isSupported() &&
                     (chain.commonAttributes.isEmpty() || RegistryBuilderChain.assigningStatement(getCursor()) != null)) {
                     new JavaIsoVisitor<Set<UUID>>() {
@@ -194,8 +207,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
         if (type == null) {
             return m;
         }
-        if (passesRegistryAsStepMeterRegistry(type, method.getArguments())) {
-            return mark(m, USED_AS_STEP_METER_REGISTRY);
+        String stepUse = stepTypeUse(type, method.getArguments());
+        if (stepUse != null) {
+            return mark(m, stepUse);
         }
         JavaType.FullyQualified declaringType = type.getDeclaringType();
         if (isRegistryBuilder(declaringType) || TypeUtils.isOfClassType(declaringType, ATTRIBUTES) ||
@@ -216,24 +230,49 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
         return m;
     }
 
-    private static boolean passesRegistryAsStepMeterRegistry(JavaType.@Nullable Method type, List<Expression> arguments) {
+    /**
+     * Why passing these arguments uses the registry or its configuration as a step type the OTLP ones aren't, or
+     * {@code null} when they don't.
+     */
+    private static @Nullable String stepTypeUse(JavaType.@Nullable Method type, List<Expression> arguments) {
         if (type == null) {
-            return false;
+            return null;
         }
         List<JavaType> parameters = type.getParameterTypes();
         for (int i = 0; i < arguments.size() && i < parameters.size(); i++) {
             if (TypeUtils.isOfClassType(parameters.get(i), STEP_METER_REGISTRY) && isRegistry(arguments.get(i).getType())) {
-                return true;
+                return USED_AS_STEP_METER_REGISTRY;
+            }
+            if (TypeUtils.isOfClassType(parameters.get(i), STEP_REGISTRY_CONFIG) &&
+                isAssignableToRegistryConfig(arguments.get(i).getType())) {
+                return USED_AS_STEP_REGISTRY_CONFIG;
             }
         }
-        return false;
+        return null;
+    }
+
+    /**
+     * Why a variable, return value or cast of this type keeps the registry or its configuration as a step type the
+     * OTLP ones aren't, or {@code null} when it doesn't.
+     */
+    private static @Nullable String stepType(@Nullable JavaType type) {
+        if (TypeUtils.isOfClassType(type, STEP_METER_REGISTRY)) {
+            return USED_AS_STEP_METER_REGISTRY;
+        } else if (TypeUtils.isOfClassType(type, STEP_REGISTRY_CONFIG)) {
+            return USED_AS_STEP_REGISTRY_CONFIG;
+        }
+        return null;
     }
 
     @Override
     public J.VariableDeclarations visitVariableDeclarations(J.VariableDeclarations multiVariable, ExecutionContext ctx) {
         J.VariableDeclarations v = super.visitVariableDeclarations(multiVariable, ctx);
-        if (TypeUtils.isOfClassType(multiVariable.getType(), STEP_METER_REGISTRY)) {
-            return mark(v, USED_AS_STEP_METER_REGISTRY);
+        Object parent = getCursor().getParentTreeCursor().getValue();
+        // What a method or lambda is called with is checked where it is called
+        String stepType = parent instanceof J.MethodDeclaration || parent instanceof J.Lambda.Parameters ? null :
+                stepType(multiVariable.getType());
+        if (stepType != null) {
+            return mark(v, stepType);
         }
         return v;
     }
@@ -241,9 +280,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     @Override
     public J.MethodDeclaration visitMethodDeclaration(J.MethodDeclaration method, ExecutionContext ctx) {
         J.MethodDeclaration m = super.visitMethodDeclaration(method, ctx);
-        if (method.getReturnTypeExpression() != null &&
-            TypeUtils.isOfClassType(method.getReturnTypeExpression().getType(), STEP_METER_REGISTRY)) {
-            return mark(m, USED_AS_STEP_METER_REGISTRY);
+        String stepType = method.getReturnTypeExpression() == null ? null : stepType(method.getReturnTypeExpression().getType());
+        if (stepType != null) {
+            return mark(m, stepType);
         }
         return m;
     }
@@ -251,8 +290,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     @Override
     public J.TypeCast visitTypeCast(J.TypeCast typeCast, ExecutionContext ctx) {
         J.TypeCast t = super.visitTypeCast(typeCast, ctx);
-        if (TypeUtils.isOfClassType(typeCast.getType(), STEP_METER_REGISTRY)) {
-            return mark(t, USED_AS_STEP_METER_REGISTRY);
+        String stepType = stepType(typeCast.getType());
+        if (stepType != null) {
+            return mark(t, stepType);
         }
         return t;
     }
@@ -285,8 +325,9 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     @Override
     public J.NewClass visitNewClass(J.NewClass newClass, ExecutionContext ctx) {
         J.NewClass n = super.visitNewClass(newClass, ctx);
-        if (passesRegistryAsStepMeterRegistry(newClass.getConstructorType(), newClass.getArguments())) {
-            return mark(n, USED_AS_STEP_METER_REGISTRY);
+        String stepUse = stepTypeUse(newClass.getConstructorType(), newClass.getArguments());
+        if (stepUse != null) {
+            return mark(n, stepUse);
         }
         if (isRegistry(newClass.getType())) {
             return mark(n, "the registry is constructed without its builder");
@@ -296,9 +337,10 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
             return mark(n, "`" + ((JavaType.FullyQualified) newClass.getType()).getClassName() +
                                          "` is used outside a registry `builder(..)...build()` chain");
         }
-        if (newClass.getBody() != null && newClass.getClazz() != null &&
-            isRegistryConfig(newClass.getClazz().getType())) {
-            String reason = unsupportedConfiguration(newClass.getBody());
+        if (newClass.getBody() != null && newClass.getClazz() != null) {
+            JavaType clazz = newClass.getClazz().getType();
+            String reason = isRegistryConfig(clazz) ? unsupportedConfiguration(newClass.getBody(), null) :
+                    isAssignableToRegistryConfig(clazz) ? overriddenConfigOnlyMethod(newClass.getBody()) : null;
             if (reason != null) {
                 return mark(n, reason);
             }
@@ -322,20 +364,32 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
                     return mark(c, reason);
                 }
             }
-            String reason = unsupportedConfiguration(classDecl.getBody());
+            String reason = unsupportedConfiguration(classDecl.getBody(), classDecl.getPrimaryConstructor());
             if (reason != null) {
                 return mark(c, reason);
             }
         } else if (isAssignableToRegistryConfig(classDecl.getType())) {
-            for (Statement statement : classDecl.getBody().getStatements()) {
-                if (statement instanceof J.MethodDeclaration &&
-                    CONFIG_ONLY_METHODS.contains(((J.MethodDeclaration) statement).getSimpleName())) {
-                    return mark(c, "extends an implementation of `NewRelicRegistryConfig` " +
-                                                 "and overrides `" + ((J.MethodDeclaration) statement).getSimpleName() + "()`");
-                }
+            String reason = overriddenConfigOnlyMethod(classDecl.getBody());
+            if (reason != null) {
+                return mark(c, reason);
             }
         }
         return c;
+    }
+
+    /**
+     * Why a subclass of a configuration can't be migrated along with the configuration, for overriding a method
+     * {@code OtlpConfig} doesn't have, or {@code null} when it overrides none.
+     */
+    private static @Nullable String overriddenConfigOnlyMethod(J.Block body) {
+        for (Statement statement : body.getStatements()) {
+            if (statement instanceof J.MethodDeclaration &&
+                CONFIG_ONLY_METHODS.contains(((J.MethodDeclaration) statement).getSimpleName())) {
+                return "extends an implementation of `NewRelicRegistryConfig` and overrides `" +
+                       ((J.MethodDeclaration) statement).getSimpleName() + "()`";
+            }
+        }
+        return null;
     }
 
     @Override
@@ -386,9 +440,21 @@ class UnsupportedNewRelicUsage extends JavaIsoVisitor<ExecutionContext> {
     }
 
     /**
-     * Why the body of a {@code NewRelicRegistryConfig} implementation can't be migrated, or {@code null} when it can.
+     * Why the body of a {@code NewRelicRegistryConfig} implementation, and the components of a record, can't be
+     * migrated, or {@code null} when they can.
      */
-    private static @Nullable String unsupportedConfiguration(J.Block body) {
+    private static @Nullable String unsupportedConfiguration(J.Block body, @Nullable List<Statement> recordComponents) {
+        if (recordComponents != null) {
+            for (Statement component : recordComponents) {
+                if (component instanceof J.VariableDeclarations) {
+                    for (J.VariableDeclarations.NamedVariable variable : ((J.VariableDeclarations) component).getVariables()) {
+                        if (GENERATED_METHODS.contains(variable.getSimpleName())) {
+                            return "the configuration already declares `" + variable.getSimpleName() + "()`";
+                        }
+                    }
+                }
+            }
+        }
         for (Statement statement : body.getStatements()) {
             if (!(statement instanceof J.MethodDeclaration)) {
                 continue;

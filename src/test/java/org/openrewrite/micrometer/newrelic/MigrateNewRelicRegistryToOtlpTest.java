@@ -22,7 +22,9 @@ import org.openrewrite.java.JavaParser;
 import org.openrewrite.test.RecipeSpec;
 import org.openrewrite.test.RewriteTest;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.openrewrite.gradle.Assertions.buildGradle;
+import static org.openrewrite.gradle.Assertions.buildGradleKts;
 import static org.openrewrite.gradle.Assertions.settingsGradle;
 import static org.openrewrite.gradle.toolingapi.Assertions.withToolingApi;
 import static org.openrewrite.java.Assertions.mavenProject;
@@ -30,6 +32,7 @@ import static org.openrewrite.java.Assertions.srcMainJava;
 import static org.openrewrite.java.Assertions.java;
 import static org.openrewrite.maven.Assertions.pomXml;
 import static org.openrewrite.properties.Assertions.properties;
+import static org.openrewrite.test.SourceSpecs.other;
 import static org.openrewrite.test.SourceSpecs.text;
 
 class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
@@ -40,7 +43,8 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
           .parser(JavaParser.fromJavaVersion()
             .classpathFromResources(new InMemoryExecutionContext(),
               "micrometer-registry-new-relic-0.10", "telemetry-core", "micrometer-core-1.11",
-              "micrometer-commons-1.11", "micrometer-observation-1.11", "micrometer-registry-otlp-1.11"));
+              "micrometer-commons-1.11", "micrometer-observation-1.11", "micrometer-registry-otlp-1.11")
+            .addClasspathEntry(JavaParser.dependenciesFromClasspath("spring-context").get(0)));
     }
 
     //language=java
@@ -68,12 +72,45 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
       }
       """;
 
+    //language=java
+    private static final String BEAN_BEFORE = """
+      import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+      import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+      import org.springframework.context.annotation.Bean;
+      import org.springframework.context.annotation.Configuration;
+
+      @Configuration
+      class MetricsConfiguration {
+          @Bean
+          NewRelicRegistry newRelicMeterRegistry(NewRelicRegistryConfig config) {
+              return NewRelicRegistry.builder(config).build();
+          }
+      }
+      """;
+
+    //language=java
+    private static final String BEAN_AFTER = """
+      import io.micrometer.core.instrument.Clock;
+      import io.micrometer.registry.otlp.OtlpConfig;
+      import io.micrometer.registry.otlp.OtlpMeterRegistry;
+      import org.springframework.context.annotation.Bean;
+      import org.springframework.context.annotation.Configuration;
+
+      @Configuration
+      class MetricsConfiguration {
+          @Bean
+          OtlpMeterRegistry newRelicMeterRegistry(OtlpConfig config) {
+              return new OtlpMeterRegistry(config, Clock.SYSTEM);
+          }
+      }
+      """;
+
     @DocumentExample
     @Test
     void springBoot3ManagesTheOtlpRegistry() {
         rewriteRun(
           mavenProject("app",
-            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            srcMainJava(java(BEAN_BEFORE, BEAN_AFTER)),
             //language=xml
             pomXml(
               """
@@ -122,6 +159,65 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
                         <dependency>
                             <groupId>io.micrometer</groupId>
                             <artifactId>micrometer-registry-otlp</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void springBoot3RegistryThatIsNoBeanLeavesTheRepositoryAlone() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(
+              """
+                import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+                import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+                import io.micrometer.core.instrument.Metrics;
+
+                class MetricsSetup {
+                    void register(NewRelicRegistryConfig config) {
+                        Metrics.addRegistry(NewRelicRegistry.builder(config).build());
+                    }
+                }
+                """,
+              """
+                /*~~(Not migrated to the OTLP registry: `app/src/main/java/MetricsSetup.java` builds the registry outside a `@Bean` method that returns it, so Spring Boot 3 would set up an OTLP registry of its own next to it)~~>*/import com.newrelic.telemetry.micrometer.NewRelicRegistry;
+                /*~~(Not migrated to the OTLP registry: `app/src/main/java/MetricsSetup.java` builds the registry outside a `@Bean` method that returns it, so Spring Boot 3 would set up an OTLP registry of its own next to it)~~>*/import com.newrelic.telemetry.micrometer.NewRelicRegistryConfig;
+                import io.micrometer.core.instrument.Metrics;
+
+                class MetricsSetup {
+                    void register(NewRelicRegistryConfig config) {
+                        Metrics.addRegistry(NewRelicRegistry.builder(config).build());
+                    }
+                }
+                """
+            )),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>3.1.2</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
                         </dependency>
                     </dependencies>
                 </project>
@@ -593,7 +689,7 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
         rewriteRun(
           spec -> spec.beforeRecipe(withToolingApi()),
           mavenProject("app",
-            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            srcMainJava(java(BEAN_BEFORE, BEAN_AFTER)),
             //language=groovy
             buildGradle(
               """
@@ -1698,6 +1794,519 @@ class MigrateNewRelicRegistryToOtlpTest implements RewriteTest {
             null,
             "micrometer.version=1.12.13",
             spec -> spec.path("gradle.properties")
+          )
+        );
+    }
+
+    @Test
+    void scalaSourceUsingTheRegistryLeavesTheRepositoryAlone() {
+        rewriteRun(
+          mavenProject("app",
+            text(
+              """
+                package com.example
+
+                import com.newrelic.telemetry.micrometer.{NewRelicRegistry, NewRelicRegistryConfig}
+
+                object Metrics {
+                  def registry(config: NewRelicRegistryConfig): NewRelicRegistry =
+                    NewRelicRegistry.builder(config).build()
+                }
+                """,
+              spec -> spec.path("src/main/scala/com/example/Metrics.scala")
+            ),
+            //language=xml
+            pomXml(PLAIN_POM_BEFORE)
+          )
+        );
+    }
+
+    @Test
+    void moduleWhoseNearerMicrometerStaysOldIsLeftAlone() {
+        rewriteRun(
+          //language=xml
+          pomXml(
+            """
+              <project>
+                  <modelVersion>4.0.0</modelVersion>
+                  <groupId>com.example</groupId>
+                  <artifactId>shop</artifactId>
+                  <version>1.0.0</version>
+                  <packaging>pom</packaging>
+                  <modules>
+                      <module>lib</module>
+                      <module>app</module>
+                  </modules>
+              </project>
+              """
+          ),
+          mavenProject("lib",
+            srcMainJava(java(REGISTRY_BEFORE, spec -> spec.after(actual -> {
+                org.assertj.core.api.Assertions.assertThat(actual)
+                  .as("app keeps micrometer-core 1.9.0 from micrometer-registry-prometheus, nearer than the OTLP registry's")
+                  .contains("Not migrated to the OTLP registry: ");
+                return actual;
+            }))),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>lib</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          ),
+          mavenProject("app",
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                            <version>1.9.0</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.example</groupId>
+                            <artifactId>lib</artifactId>
+                            <version>1.0.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void enforcedPlatformPinningMicrometerLeavesTheRepositoryAlone() {
+        rewriteRun(
+          spec -> spec.beforeRecipe(withToolingApi()),
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, spec -> spec.after(actual -> {
+                org.assertj.core.api.Assertions.assertThat(actual)
+                  .as("the enforced Spring Boot 2.7 platform keeps micrometer-registry-otlp at 1.9, whose OtlpConfig has no headers()")
+                  .contains("Not migrated to the OTLP registry: ");
+                return actual;
+            }))),
+            //language=groovy
+            buildGradle(
+              """
+                plugins {
+                    id 'java'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencies {
+                    implementation enforcedPlatform('org.springframework.boot:spring-boot-dependencies:2.7.18')
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'com.newrelic.telemetry:micrometer-registry-new-relic:0.10.0'
+                }
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void micrometerVersionSetInTheBuildScriptIsRaised() {
+        rewriteRun(
+          spec -> spec.beforeRecipe(withToolingApi()),
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=groovy
+            buildGradle(
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                ext['micrometer.version'] = '1.10.13'
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:2.7.18'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'com.newrelic.telemetry:micrometer-registry-new-relic:0.10.0'
+                }
+                """,
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                ext['micrometer.version'] = '1.12.13'
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:2.7.18'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'io.micrometer:micrometer-registry-otlp:1.12.13'
+                }
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void explicitMicrometerCoreVersionUnderSpringBoot2IsRaisedToo() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.5.5</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                            <version>1.7.12</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """,
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.5.5</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <micrometer.version>1.12.13</micrometer.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-core</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void springBoot25PrometheusRegistryGetsThePrometheusClientMicrometer112Needs() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.5.5</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """,
+              // Spring Boot 2.5 manages simpleclient 0.10.0, which lacks the exemplars the Prometheus registry of
+              // Micrometer 1.12 uses
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.5.5</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <properties>
+                        <micrometer.version>1.12.13</micrometer.version>
+                        <prometheus-pushgateway.version>0.16.0</prometheus-pushgateway.version>
+                    </properties>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-otlp</artifactId>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void micrometerArtifactInAVersionOfItsOwnLeavesTheRepositoryAlone() {
+        rewriteRun(
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, spec -> spec.after(actual -> {
+                assertThat(actual).contains(
+                  "Not migrated to the OTLP registry: `app/pom.xml` resolves io.micrometer:micrometer-registry-prometheus 1.7.4, " +
+                  "which would stay behind Micrometer 1.12.13");
+                return actual;
+            }))),
+            //language=xml
+            pomXml(
+              """
+                <project>
+                    <modelVersion>4.0.0</modelVersion>
+                    <parent>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-starter-parent</artifactId>
+                        <version>2.5.5</version>
+                    </parent>
+                    <groupId>com.example</groupId>
+                    <artifactId>app</artifactId>
+                    <version>1.0.0</version>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.springframework.boot</groupId>
+                            <artifactId>spring-boot-starter-actuator</artifactId>
+                        </dependency>
+                        <dependency>
+                            <groupId>io.micrometer</groupId>
+                            <artifactId>micrometer-registry-prometheus</artifactId>
+                            <version>1.7.4</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>com.newrelic.telemetry</groupId>
+                            <artifactId>micrometer-registry-new-relic</artifactId>
+                            <version>0.10.0</version>
+                        </dependency>
+                    </dependencies>
+                </project>
+                """
+            )
+          )
+        );
+    }
+
+    @Test
+    void unreadScalaSourceLeavesTheRepositoryAlone() {
+        rewriteRun(
+          mavenProject("app",
+            other("object Metrics", spec -> spec.path("src/main/scala/com/example/Metrics.scala")),
+            //language=xml
+            pomXml(PLAIN_POM_BEFORE)
+          )
+        );
+    }
+
+    @Test
+    void gradleSpringBoot25PrometheusRegistryGetsThePrometheusClientMicrometer112Needs() {
+        rewriteRun(
+          spec -> spec.beforeRecipe(withToolingApi()),
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=groovy
+            buildGradle(
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:2.5.15'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'io.micrometer:micrometer-registry-prometheus'
+                    implementation 'com.newrelic.telemetry:micrometer-registry-new-relic:0.10.0'
+                }
+                """,
+              """
+                plugins {
+                    id 'java'
+                    id 'io.spring.dependency-management' version '1.1.7'
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                dependencyManagement {
+                    imports {
+                        mavenBom 'org.springframework.boot:spring-boot-dependencies:2.5.15'
+                    }
+                }
+
+                dependencies {
+                    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+                    implementation 'io.micrometer:micrometer-registry-prometheus'
+                    implementation 'io.micrometer:micrometer-registry-otlp:1.12.13'
+                }
+                """
+            ),
+            properties(
+              null,
+              """
+                micrometer.version=1.12.13
+                prometheus-pushgateway.version=0.16.0
+                """,
+              spec -> spec.path("gradle.properties")
+            )
+          )
+        );
+    }
+
+    @Test
+    void kotlinBuildSettingMicrometerVersionGetsItRaised() {
+        rewriteRun(
+          spec -> spec.beforeRecipe(withToolingApi()),
+          mavenProject("app",
+            srcMainJava(java(REGISTRY_BEFORE, REGISTRY_AFTER)),
+            //language=kotlin
+            buildGradleKts(
+              """
+                plugins {
+                    java
+                    id("io.spring.dependency-management") version "1.1.7"
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                extra["micrometer.version"] = "1.10.13"
+
+                dependencyManagement {
+                    imports {
+                        mavenBom("org.springframework.boot:spring-boot-dependencies:2.7.18")
+                    }
+                }
+
+                dependencies {
+                    implementation("org.springframework.boot:spring-boot-starter-actuator")
+                    implementation("com.newrelic.telemetry:micrometer-registry-new-relic:0.10.0")
+                }
+                """,
+              """
+                plugins {
+                    java
+                    id("io.spring.dependency-management") version "1.1.7"
+                }
+
+                repositories {
+                    mavenCentral()
+                }
+
+                extra["micrometer.version"] = "1.12.13"
+
+                dependencyManagement {
+                    imports {
+                        mavenBom("org.springframework.boot:spring-boot-dependencies:2.7.18")
+                    }
+                }
+
+                dependencies {
+                    implementation("org.springframework.boot:spring-boot-starter-actuator")
+                    implementation("io.micrometer:micrometer-registry-otlp:1.12.13")
+                }
+                """
+            )
           )
         );
     }

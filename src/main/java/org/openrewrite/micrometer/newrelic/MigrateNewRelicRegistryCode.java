@@ -45,10 +45,13 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
                          "The API key goes in the `api-key` header, the region of a configured Metric API URI picks the OTLP endpoint, " +
                          "metrics use delta temporality as the New Relic registry's did, the service name and " +
                          "`instrumentation.provider=micrometer` become resource attributes, and common attributes become common tags. " +
-                         "Methods `OtlpConfig` lacks, such as `apiKey()`, stay without `@Override`. Both the package of 0.6.0 and later " +
+                         "Methods `OtlpConfig` lacks, such as `apiKey()`, stay without `@Override`, and a `@Bean` method that returns the registry " +
+                         "as a `MeterRegistry` returns it as an `OtlpMeterRegistry`, so that Spring Boot 3 sets up no OTLP registry of its own. " +
+                         "Both the package of 0.6.0 and later " +
                          "(`com.newrelic.telemetry.micrometer`) and the one before it (`io.micrometer`) are migrated. " +
                          "A repository with a use that can't be migrated faithfully, such as a custom `HttpSender`, Kotlin code, " +
-                         "or direct use of the Telemetry SDK, is left as it is, with that use marked, and so is one whose Maven " +
+                         "direct use of the Telemetry SDK, or a registry Spring Boot 3 wouldn't see as a bean, is left as it is, " +
+                         "with that use marked, and so is one whose Maven " +
                          "or Gradle builds get the registry from somewhere `MigrateNewRelicRegistryDependency` can't change, " +
                          "such as a version catalog or a parent outside the repository. " +
                          "New Relic's OTLP endpoint takes a license key, so a configuration that used an Insert API key needs a license key instead.";
@@ -89,7 +92,8 @@ public class MigrateNewRelicRegistryCode extends ScanningRecipe<MigrateNewRelicR
         return new TreeVisitor<Tree, ExecutionContext>() {
             @Override
             public @Nullable Tree visit(@Nullable Tree tree, ExecutionContext ctx) {
-                if (!(tree instanceof JavaSourceFile) || !UnsupportedNewRelicUsage.usesNewRelic((JavaSourceFile) tree)) {
+                if (!(tree instanceof JavaSourceFile) ||
+                    !repository.newRelicSources.contains(((JavaSourceFile) tree).getSourcePath())) {
                     return tree;
                 }
                 if (repository.unsupportedCode) {

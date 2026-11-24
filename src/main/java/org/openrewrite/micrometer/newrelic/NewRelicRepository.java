@@ -25,15 +25,23 @@ import org.openrewrite.gradle.marker.GradleDependencyConfiguration;
 import org.openrewrite.gradle.marker.GradlePluginDescriptor;
 import org.openrewrite.gradle.marker.GradleProject;
 import org.openrewrite.gradle.trait.GradleMultiDependency;
+import org.openrewrite.groovy.tree.G;
+import org.openrewrite.java.JavaIsoVisitor;
+import org.openrewrite.java.tree.Expression;
+import org.openrewrite.java.tree.J;
 import org.openrewrite.java.tree.JavaSourceFile;
 import org.openrewrite.java.tree.JavaType;
 import org.openrewrite.maven.tree.*;
+import org.openrewrite.quark.Quark;
 import org.openrewrite.semver.LatestRelease;
 import org.openrewrite.xml.tree.Xml;
 
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
+import static java.util.Collections.emptyList;
 import static org.openrewrite.micrometer.newrelic.NewRelicTypes.*;
 
 /**
@@ -90,6 +98,25 @@ final class NewRelicRepository {
     final Set<Path> unparsedNewRelicSources = new LinkedHashSet<>();
 
     /**
+     * Source files in a JVM language that weren't read at all, such as Scala, so the migration can't tell whether
+     * they use the registry.
+     */
+    final Set<Path> unreadSources = new LinkedHashSet<>();
+
+    /**
+     * The sources that build a registry somewhere other than in a {@code @Bean} method that returns it.
+     */
+    final Set<Path> sourcesBuildingRegistryOutsideBean = new LinkedHashSet<>();
+
+    /**
+     * The types the repository's Java sources declare, and the classes and interfaces its Java sources use that
+     * implement {@code NewRelicRegistryConfig}, with every one between them and it. A configuration class from outside
+     * the repository can't be migrated along with the code that uses it.
+     */
+    final Set<String> declaredTypes = new HashSet<>();
+    final Set<String> configurationTypes = new LinkedHashSet<>();
+
+    /**
      * The directories with a pom or Gradle build file that has the model of its build, and those with one that
      * doesn't, as when it failed to parse.
      */
@@ -108,13 +135,43 @@ final class NewRelicRepository {
                     invokedConfigMethods.add(method.getName());
                 }
             }
-            if (UnsupportedNewRelicUsage.usesNewRelic(java)) {
+            boolean namesRegistry = false;
+            if (java instanceof J.CompilationUnit) {
+                AtomicBoolean names = new AtomicBoolean();
+                new JavaIsoVisitor<Set<String>>() {
+                    @Override
+                    public J.ClassDeclaration visitClassDeclaration(J.ClassDeclaration classDecl, Set<String> declared) {
+                        if (classDecl.getType() != null) {
+                            declared.add(classDecl.getType().getFullyQualifiedName());
+                        }
+                        return super.visitClassDeclaration(classDecl, declared);
+                    }
+
+                    @Override
+                    public J.Literal visitLiteral(J.Literal literal, Set<String> declared) {
+                        if (literal.getValue() instanceof String && otlpTypeNamed((String) literal.getValue()) != null) {
+                            names.set(true);
+                        }
+                        return literal;
+                    }
+                }.visit(java, declaredTypes);
+                namesRegistry = names.get();
+            }
+            for (JavaType type : java.getTypesInUse().getTypesInUse()) {
+                if (type instanceof JavaType.FullyQualified) {
+                    addConfigurationTypes((JavaType.FullyQualified) type, new HashSet<>());
+                }
+            }
+            if (UnsupportedNewRelicUsage.usesNewRelic(java) || namesRegistry) {
                 usesNewRelic = true;
                 newRelicSources.add(path);
                 if (!unsupportedCode) {
                     UnsupportedNewRelicUsage unsupported = new UnsupportedNewRelicUsage();
                     unsupported.visit(java, ctx);
                     unsupportedCode = unsupported.found;
+                    if (unsupported.registryOutsideBean) {
+                        sourcesBuildingRegistryOutsideBean.add(path);
+                    }
                 }
             }
             Optional<GradleProject> gradle = java.getMarkers().findFirst(GradleProject.class);
@@ -131,6 +188,10 @@ final class NewRelicRepository {
                 usesNewRelic = true;
                 unparsedNewRelicSources.add(path);
             }
+        } else if (sourceFile instanceof Quark && isJvmSource(path) && !isParsedLanguage(path)) {
+            // Code in a language the migration doesn't read, which may use the registry
+            usesNewRelic = true;
+            unreadSources.add(path);
         }
 
         String fileName = path.getFileName().toString();
@@ -176,6 +237,28 @@ final class NewRelicRepository {
     }
 
     /**
+     * Whether the Maven module or Gradle project of a source file has Spring Boot 3's actuator, which sets up an OTLP
+     * registry of its own once the OTLP registry is on the classpath, unless a bean has that registry's type.
+     */
+    private boolean bootConfiguresOtlp(Path source) {
+        for (Path directory = parent(source); ; directory = parent(directory)) {
+            MavenModule module = mavenModules.get(directory.resolve("pom.xml"));
+            if (module != null) {
+                return module.bootConfiguresOtlp;
+            }
+            for (String buildFile : new String[]{"build.gradle", "build.gradle.kts"}) {
+                GradleBuild build = gradleBuilds.get(directory.resolve(buildFile));
+                if (build != null) {
+                    return build.bootConfiguresOtlp;
+                }
+            }
+            if (directory.toString().isEmpty()) {
+                return false;
+            }
+        }
+    }
+
+    /**
      * The build file of the nearest directory above a source file that has one, when that build file has no model of
      * its build.
      */
@@ -194,7 +277,33 @@ final class NewRelicRepository {
         }
     }
 
+    /**
+     * Adds a type the repository uses and every type between it and {@code NewRelicRegistryConfig}, where it
+     * implements that.
+     */
+    private void addConfigurationTypes(JavaType.@Nullable FullyQualified type, Set<String> seen) {
+        if (type == null || isNewRelicTypeName(type.getFullyQualifiedName()) ||
+            !isAssignableToRegistryConfig(type) || !seen.add(type.getFullyQualifiedName())) {
+            return;
+        }
+        if (!ANONYMOUS_CLASS.matcher(type.getFullyQualifiedName()).find()) {
+            configurationTypes.add(type.getFullyQualifiedName());
+        }
+        addConfigurationTypes(type.getSupertype(), seen);
+        for (JavaType.FullyQualified anInterface : type.getInterfaces()) {
+            addConfigurationTypes(anInterface, seen);
+        }
+    }
+
+    private static final Pattern ANONYMOUS_CLASS = Pattern.compile("\\$\\d");
+
     private static boolean isJvmSource(Path path) {
+        String name = path.getFileName().toString();
+        return isParsedLanguage(path) || name.endsWith(".scala") || name.endsWith(".sc") ||
+               name.endsWith(".clj") || name.endsWith(".cljc");
+    }
+
+    private static boolean isParsedLanguage(Path path) {
         String name = path.getFileName().toString();
         return name.endsWith(".java") || name.endsWith(".kt") || name.endsWith(".groovy");
     }
@@ -209,9 +318,69 @@ final class NewRelicRepository {
         return parent == null ? path.getFileSystem().getPath("") : parent;
     }
 
-    static boolean needsNewerMicrometer(String version) {
-        return new LatestRelease(null).compare(null, version, "1.11.0") < 0;
+    private static final String MICROMETER_VERSION_REFERENCE = "${" + MICROMETER_VERSION_PROPERTY + "}";
+    private static final String PROMETHEUS_REGISTRY = "micrometer-registry-prometheus";
+    private static final String SPRING_BOOT_GROUP_ID = "org.springframework.boot";
+    private static final String ACTUATOR_AUTOCONFIGURE = "spring-boot-actuator-autoconfigure";
+    private static final String[] PROMETHEUS_CLIENT_PROPERTIES = {"prometheus-client.version", "prometheus-pushgateway.version"};
+
+    /**
+     * Gradle methods that pin a version over the one a declaration asks for.
+     */
+    private static final Set<String> PINNING_METHODS = new HashSet<>(Arrays.asList("enforcedPlatform", "strictly", "force"));
+
+    /**
+     * What a Gradle build file sets {@code micrometer.version} to, where this assignment or call sets it as an extra
+     * property: {@code ext['micrometer.version'] = ..}, {@code ext.set('micrometer.version', ..)}, or Kotlin's
+     * {@code extra["micrometer.version"] = ..} and {@code extra.set("micrometer.version", ..)}.
+     */
+    static @Nullable Expression micrometerVersionExtra(J tree) {
+        if (tree instanceof J.Assignment) {
+            J.Assignment assignment = (J.Assignment) tree;
+            Expression variable = assignment.getVariable();
+            // Groovy reads the index as a binary access operator, Kotlin as a call of the indexed get
+            Expression index = variable instanceof J.ArrayAccess ? ((J.ArrayAccess) variable).getDimension().getIndex() :
+                    variable instanceof G.Binary && ((G.Binary) variable).getOperator() == G.Binary.Type.Access ?
+                            ((G.Binary) variable).getRight() :
+                    variable instanceof J.MethodInvocation && ((J.MethodInvocation) variable).getArguments().size() == 1 ?
+                            ((J.MethodInvocation) variable).getArguments().get(0) : null;
+            if (index != null && isMicrometerVersionName(index)) {
+                return assignment.getAssignment();
+            }
+        } else if (tree instanceof J.MethodInvocation) {
+            J.MethodInvocation method = (J.MethodInvocation) tree;
+            if ("set".equals(method.getSimpleName()) && method.getArguments().size() == 2 &&
+                isMicrometerVersionName(method.getArguments().get(0))) {
+                return method.getArguments().get(1);
+            }
+        }
+        return null;
     }
+
+    private static boolean isMicrometerVersionName(Expression expression) {
+        return expression instanceof J.Literal && MICROMETER_VERSION_PROPERTY.equals(((J.Literal) expression).getValue());
+    }
+
+    static boolean needsNewerMicrometer(String version) {
+        return isOlder(version, "1.11.0");
+    }
+
+    static boolean isOlder(String version, String than) {
+        return new LatestRelease(null).compare(null, version, than) < 0;
+    }
+
+    /**
+     * The Prometheus client {@code micrometer-registry-prometheus} {@value #MICROMETER_VERSION} is built against.
+     * Spring Boot 2.5 and older manage one without the exemplars it uses.
+     */
+    static final String PROMETHEUS_CLIENT_VERSION = "0.16.0";
+
+    /**
+     * Micrometer's artifacts that {@code micrometer-core} brings itself, so that they follow it where nothing else
+     * decides their version.
+     */
+    private static final Set<String> BROUGHT_BY_MICROMETER_CORE = new HashSet<>(Arrays.asList(
+            "micrometer-commons", "micrometer-observation"));
 
     private static boolean isNewRelic(@Nullable String groupId, String artifactId) {
         return GROUP_ID.equals(groupId) && ARTIFACT_ID.equals(artifactId);
@@ -248,6 +417,30 @@ final class NewRelicRepository {
         final boolean importsMicrometerBom;
 
         /**
+         * Whether the pom's own {@code micrometer-core} declaration takes its version from {@code micrometer.version}.
+         */
+        final boolean micrometerCoreVersionFollowsProperty;
+
+        /**
+         * Micrometer's other artifacts the module resolves, but the OTLP registry, with their versions; those a BOM
+         * or parent manages, those that follow {@code micrometer.version}, and those the pom declares in a version
+         * of its own.
+         */
+        final Map<String, String> micrometerArtifacts = new TreeMap<>();
+        final Set<String> managedMicrometerArtifacts = new HashSet<>();
+        final Set<String> micrometerArtifactsFollowingProperty = new HashSet<>();
+        final Set<String> pinnedMicrometerArtifacts = new HashSet<>();
+
+        /**
+         * The Prometheus client of a module with Micrometer's Prometheus registry, and the property of Spring Boot's
+         * dependency management that sets it.
+         */
+        final @Nullable String prometheusClientVersion;
+        final @Nullable String prometheusClientProperty;
+
+        final boolean bootConfiguresOtlp;
+
+        /**
          * The OTLP registry's version where a BOM or parent manages it.
          */
         final @Nullable String managedOtlpVersion;
@@ -260,13 +453,21 @@ final class NewRelicRepository {
 
             boolean requests = false;
             boolean declaresCore = false;
+            boolean coreFollowsProperty = false;
             for (Dependency dependency : pom.getRequested().getDependencies()) {
                 requests |= isNewRelic(dependency.getGroupId(), dependency.getArtifactId());
-                declaresCore |= isMicrometerCore(dependency.getGroupId(), dependency.getArtifactId()) &&
-                                dependency.getVersion() != null;
+                String version = dependency.getVersion() == null ? null : dependency.getVersion().trim();
+                if (isMicrometerCore(dependency.getGroupId(), dependency.getArtifactId()) && version != null) {
+                    declaresCore = true;
+                    coreFollowsProperty = MICROMETER_VERSION_REFERENCE.equals(version);
+                } else if (MICROMETER_GROUP_ID.equals(dependency.getGroupId()) && version != null &&
+                           !MICROMETER_VERSION_REFERENCE.equals(version)) {
+                    pinnedMicrometerArtifacts.add(dependency.getArtifactId());
+                }
             }
             this.requestsNewRelic = requests;
             this.declaresMicrometerCoreVersion = declaresCore;
+            this.micrometerCoreVersionFollowsProperty = coreFollowsProperty;
 
             boolean manages = false;
             for (ManagedDependency managed : pom.getRequested().getDependencyManagement()) {
@@ -285,12 +486,53 @@ final class NewRelicRepository {
                         continue;
                     }
                     if (brings(dependency, GROUP_ID, ARTIFACT_ID, new HashSet<>())) {
+                        // It brings the OTLP registry, and Micrometer in its version, once that is migrated too
                         resolvesNewRelic = true;
                         bringingNewRelic.add(dependency.getGroupId() + ":" + dependency.getArtifactId());
-                    }
-                    if (!isMicrometerCore(dependency.getGroupId(), dependency.getArtifactId()) &&
-                        brings(dependency, MICROMETER_GROUP_ID, MICROMETER_CORE, new HashSet<>())) {
+                    } else if (!isMicrometerCore(dependency.getGroupId(), dependency.getArtifactId()) &&
+                               brings(dependency, MICROMETER_GROUP_ID, MICROMETER_CORE, new HashSet<>())) {
                         otherDependenciesBringMicrometerCore = true;
+                    }
+                }
+            }
+
+            String prometheusClient = null;
+            boolean prometheusRegistry = false;
+            for (Scope scope : new Scope[]{Scope.Compile, Scope.Runtime}) {
+                for (ResolvedDependency dependency : result.getDependencies().getOrDefault(scope, emptyList())) {
+                    if (MICROMETER_GROUP_ID.equals(dependency.getGroupId()) &&
+                        !MICROMETER_CORE.equals(dependency.getArtifactId()) &&
+                        !OTLP_ARTIFACT_ID.equals(dependency.getArtifactId())) {
+                        micrometerArtifacts.putIfAbsent(dependency.getArtifactId(), dependency.getVersion());
+                        prometheusRegistry |= PROMETHEUS_REGISTRY.equals(dependency.getArtifactId());
+                    } else if ("io.prometheus".equals(dependency.getGroupId()) && "simpleclient".equals(dependency.getArtifactId()) &&
+                               prometheusClient == null) {
+                        prometheusClient = dependency.getVersion();
+                    }
+                }
+            }
+            this.prometheusClientVersion = prometheusRegistry ? prometheusClient : null;
+            boolean bootOtlp = false;
+            for (Scope scope : new Scope[]{Scope.Compile, Scope.Runtime}) {
+                for (ResolvedDependency actuator : result.findDependencies(SPRING_BOOT_GROUP_ID, ACTUATOR_AUTOCONFIGURE, scope)) {
+                    bootOtlp |= !isOlder(actuator.getVersion(), "3.0.0");
+                }
+            }
+            this.bootConfiguresOtlp = bootOtlp;
+            String prometheusProperty = null;
+            for (String property : PROMETHEUS_CLIENT_PROPERTIES) {
+                if (prometheusClientVersion != null && prometheusClientVersion.equals(pom.getProperties().get(property))) {
+                    prometheusProperty = property;
+                }
+            }
+            this.prometheusClientProperty = prometheusProperty;
+            for (ResolvedManagedDependency managed : pom.getDependencyManagement()) {
+                if (MICROMETER_GROUP_ID.equals(managed.getGroupId())) {
+                    managedMicrometerArtifacts.add(managed.getArtifactId());
+                    ResolvedGroupArtifactVersion bom = managed.getBomGav();
+                    if (bom != null && MICROMETER_GROUP_ID.equals(bom.getGroupId()) && "micrometer-bom".equals(bom.getArtifactId()) ||
+                        MICROMETER_VERSION_REFERENCE.equals(managed.getRequested().getVersion())) {
+                        micrometerArtifactsFollowingProperty.add(managed.getArtifactId());
                     }
                 }
             }
@@ -321,6 +563,30 @@ final class NewRelicRepository {
             }
             this.importsMicrometerBom = importsBom;
             this.managedOtlpVersion = pom.getManagedVersion(MICROMETER_GROUP_ID, OTLP_ARTIFACT_ID, null, null);
+        }
+
+        /**
+         * One of Micrometer's other artifacts that would stay older than the Micrometer the migration raises the
+         * module to, through {@code micrometer.version} or else through {@code micrometer-core} or the OTLP
+         * registry's own version, as {@code groupId:artifactId version}, or {@code null} when none would.
+         */
+        @Nullable
+        String laggingMicrometerArtifact(boolean throughProperty) {
+            for (Map.Entry<String, String> artifact : micrometerArtifacts.entrySet()) {
+                String artifactId = artifact.getKey();
+                if (!isOlder(artifact.getValue(), MICROMETER_VERSION)) {
+                    continue;
+                }
+                boolean followsCore = BROUGHT_BY_MICROMETER_CORE.contains(artifactId) &&
+                                      !managedMicrometerArtifacts.contains(artifactId);
+                boolean stays = pinnedMicrometerArtifacts.contains(artifactId) || (throughProperty ?
+                        !micrometerArtifactsFollowingProperty.contains(artifactId) && !followsCore :
+                        !followsCore);
+                if (stays) {
+                    return MICROMETER_GROUP_ID + ":" + artifactId + " " + artifact.getValue();
+                }
+            }
+            return null;
         }
 
         static boolean brings(ResolvedDependency dependency, String groupId, String artifactId,
@@ -363,9 +629,62 @@ final class NewRelicRepository {
         final @Nullable String micrometerVersion;
         final boolean appliesDependencyManagement;
 
+        /**
+         * Whether the build file pins versions in a way that wins over the version the migration declares, as
+         * {@code enforcedPlatform}, {@code strictly} and {@code force} do.
+         */
+        boolean pinsVersions;
+
+        /**
+         * Whether the build file sets {@code micrometer.version} as an extra property, such as
+         * {@code ext['micrometer.version'] = '1.10.13'}, which wins over {@code gradle.properties}, and whether it
+         * sets it to something other than a string the migration can change.
+         */
+        boolean setsMicrometerVersionExtra;
+        boolean setsMicrometerVersionExtraToExpression;
+
+        /**
+         * Micrometer's other artifacts the project resolves, but the OTLP registry, with their versions, and those the
+         * build file declares in a version of its own.
+         */
+        final Map<String, String> micrometerArtifacts = new TreeMap<>();
+        final Set<String> pinnedMicrometerArtifacts = new HashSet<>();
+
+        final @Nullable String springBootVersion;
+        final @Nullable String prometheusClientVersion;
+        final boolean bootConfiguresOtlp;
+
         GradleBuild(JavaSourceFile build, GradleProject project, ExecutionContext ctx) {
             this.path = build.getSourcePath();
             this.project = project.getPath();
+            new JavaIsoVisitor<Integer>() {
+                @Override
+                public J.MethodInvocation visitMethodInvocation(J.MethodInvocation method, Integer p) {
+                    pinsVersions |= PINNING_METHODS.contains(method.getSimpleName());
+                    noteMicrometerVersionExtra(micrometerVersionExtra(method));
+                    return super.visitMethodInvocation(method, p);
+                }
+
+                @Override
+                public J.Assignment visitAssignment(J.Assignment assignment, Integer p) {
+                    Expression variable = assignment.getVariable();
+                    String name = variable instanceof J.Identifier ? ((J.Identifier) variable).getSimpleName() :
+                            variable instanceof J.FieldAccess ? ((J.FieldAccess) variable).getSimpleName() : null;
+                    pinsVersions |= "force".equals(name) || "isForce".equals(name);
+                    noteMicrometerVersionExtra(micrometerVersionExtra(assignment));
+                    return super.visitAssignment(assignment, p);
+                }
+            }.visit(build, 0);
+            GradleMultiDependency.matcher().groupId(MICROMETER_GROUP_ID)
+                    .asVisitor((multi, b) -> {
+                        multi.forEach(dependency -> {
+                            if (dependency.getDeclaredVersion() != null &&
+                                !MICROMETER_CORE.equals(dependency.getDeclaredArtifactId())) {
+                                pinnedMicrometerArtifacts.add(dependency.getDeclaredArtifactId());
+                            }
+                        });
+                        return multi.getTree();
+                    }).visit(build, ctx);
 
             GradleMultiDependency.matcher().groupId(GROUP_ID).artifactId(ARTIFACT_ID)
                     .asVisitor((multi, b) -> {
@@ -405,22 +724,87 @@ final class NewRelicRepository {
             }
 
             String micrometer = null;
+            String springBoot = null;
+            String prometheusClient = null;
+            boolean prometheusRegistry = false;
+            boolean bootOtlp = false;
             for (String name : new String[]{"compileClasspath", "runtimeClasspath"}) {
                 GradleDependencyConfiguration configuration = project.getConfiguration(name);
-                ResolvedDependency core = configuration == null ? null :
-                        configuration.findResolvedDependency(MICROMETER_GROUP_ID, MICROMETER_CORE);
-                if (core != null) {
+                if (configuration == null) {
+                    continue;
+                }
+                ResolvedDependency core = configuration.findResolvedDependency(MICROMETER_GROUP_ID, MICROMETER_CORE);
+                if (core != null && micrometer == null) {
                     micrometer = core.getVersion();
-                    break;
+                }
+                ResolvedDependency boot = configuration.findResolvedDependency(SPRING_BOOT_GROUP_ID, "spring-boot");
+                if (boot != null && springBoot == null) {
+                    springBoot = boot.getVersion();
+                }
+                ResolvedDependency actuator = configuration.findResolvedDependency(SPRING_BOOT_GROUP_ID, ACTUATOR_AUTOCONFIGURE);
+                bootOtlp |= actuator != null && !isOlder(actuator.getVersion(), "3.0.0");
+                ResolvedDependency client = configuration.findResolvedDependency("io.prometheus", "simpleclient");
+                if (client != null && prometheusClient == null) {
+                    prometheusClient = client.getVersion();
+                }
+                for (ResolvedDependency dependency : configuration.getResolved()) {
+                    if (MICROMETER_GROUP_ID.equals(dependency.getGroupId()) &&
+                        !MICROMETER_CORE.equals(dependency.getArtifactId()) &&
+                        !OTLP_ARTIFACT_ID.equals(dependency.getArtifactId())) {
+                        micrometerArtifacts.putIfAbsent(dependency.getArtifactId(), dependency.getVersion());
+                        prometheusRegistry |= PROMETHEUS_REGISTRY.equals(dependency.getArtifactId());
+                    }
                 }
             }
             this.micrometerVersion = micrometer;
+            this.springBootVersion = springBoot;
+            this.bootConfiguresOtlp = bootOtlp;
+            this.prometheusClientVersion = prometheusRegistry ? prometheusClient : null;
 
             boolean dependencyManagement = false;
             for (GradlePluginDescriptor plugin : project.getPlugins()) {
                 dependencyManagement |= SPRING_DEPENDENCY_MANAGEMENT.equals(plugin.getId());
             }
             this.appliesDependencyManagement = dependencyManagement;
+        }
+
+        private void noteMicrometerVersionExtra(@Nullable Expression value) {
+            if (value != null) {
+                setsMicrometerVersionExtra = true;
+                setsMicrometerVersionExtraToExpression |= !(value instanceof J.Literal) ||
+                                                          !(((J.Literal) value).getValue() instanceof String);
+            }
+        }
+
+        /**
+         * One of Micrometer's other artifacts that would stay older than the Micrometer the migration raises the
+         * project to, through {@code micrometer.version} and Spring's dependency management or else through
+         * {@code micrometer-core} or the OTLP registry's own version, or {@code null} when none would.
+         */
+        @Nullable
+        String laggingMicrometerArtifact(boolean throughProperty) {
+            for (Map.Entry<String, String> artifact : micrometerArtifacts.entrySet()) {
+                String artifactId = artifact.getKey();
+                // Gradle takes the highest version each artifact is asked for, so those micrometer-core brings follow it
+                if (isOlder(artifact.getValue(), MICROMETER_VERSION) &&
+                    (pinnedMicrometerArtifacts.contains(artifactId) ||
+                     !throughProperty && !BROUGHT_BY_MICROMETER_CORE.contains(artifactId))) {
+                    return MICROMETER_GROUP_ID + ":" + artifactId + " " + artifact.getValue();
+                }
+            }
+            return null;
+        }
+
+        /**
+         * The property of Spring Boot's dependency management that sets the Prometheus client, which it names
+         * {@code prometheus-pushgateway.version} until 2.5, or {@code null} for a project without Spring Boot 2.
+         */
+        @Nullable
+        String prometheusClientProperty() {
+            if (springBootVersion == null || !springBootVersion.startsWith("2.")) {
+                return null;
+            }
+            return isOlder(springBootVersion, "2.6.0") ? "prometheus-pushgateway.version" : "prometheus-client.version";
         }
 
         /**
@@ -469,14 +853,20 @@ final class NewRelicRepository {
         final Set<Path> micrometerCoreRaises = new LinkedHashSet<>();
 
         /**
-         * The poms that get the {@code micrometer.version} property Spring Boot's dependency management reads.
+         * The poms that get properties Spring Boot's dependency management reads, such as {@code micrometer.version},
+         * with their new values.
          */
-        final Set<Path> micrometerVersionProperties = new LinkedHashSet<>();
+        final Map<Path, Map<String, String>> pomProperties = new LinkedHashMap<>();
 
         /**
-         * The directories whose {@code gradle.properties} gets the {@code micrometer.version} property.
+         * The directories whose {@code gradle.properties} gets such properties, with their new values.
          */
-        final Set<Path> gradlePropertiesDirectories = new LinkedHashSet<>();
+        final Map<Path, Map<String, String>> gradleProperties = new LinkedHashMap<>();
+
+        /**
+         * The Gradle build files whose {@code micrometer.version} extra property gets the newer version.
+         */
+        final Set<Path> micrometerVersionExtraRaises = new LinkedHashSet<>();
 
         Plan() {
         }
@@ -495,6 +885,20 @@ final class NewRelicRepository {
             }
             for (Path unparsed : repository.unparsedNewRelicSources) {
                 block("`" + unparsed + "` refers to the registry but couldn't be parsed");
+            }
+            for (Path unread : repository.unreadSources) {
+                block("`" + unread + "` wasn't read, so the migration can't tell whether it uses the registry");
+            }
+            for (Path source : repository.sourcesBuildingRegistryOutsideBean) {
+                if (repository.bootConfiguresOtlp(source)) {
+                    block("`" + source + "` builds the registry outside a `@Bean` method that returns it, so Spring " +
+                          "Boot 3 would set up an OTLP registry of its own next to it");
+                }
+            }
+            for (String type : repository.configurationTypes) {
+                if (!repository.declaredTypes.contains(type)) {
+                    block("`" + type + "`, which implements `NewRelicRegistryConfig`, is outside the repository");
+                }
             }
             if (repository.mavenModules.isEmpty() && repository.gradleBuilds.isEmpty()) {
                 block("the repository has no Maven or Gradle build whose dependencies the migration can change");
@@ -560,16 +964,34 @@ final class NewRelicRepository {
                     otlpVersion = micrometer.equals(module.managedOtlpVersion) ? null : micrometer;
                 } else {
                     MavenModule target = micrometerVersionPropertyTarget(module, modules);
+                    String lagging = module.laggingMicrometerArtifact(target != null);
+                    if (lagging != null) {
+                        block("`" + module.path + "` resolves " + lagging + ", which would stay behind Micrometer " +
+                              MICROMETER_VERSION);
+                        continue;
+                    }
                     if (target != null) {
-                        micrometerVersionProperties.add(target.path);
+                        Map<String, String> properties = pomProperties.computeIfAbsent(target.path, p -> new TreeMap<>());
+                        properties.put(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION);
+                        if (module.declaresMicrometerCoreVersion && !module.micrometerCoreVersionFollowsProperty) {
+                            micrometerCoreRaises.add(module.path);
+                        }
+                        if (module.prometheusClientVersion != null &&
+                            isOlder(module.prometheusClientVersion, PROMETHEUS_CLIENT_VERSION)) {
+                            if (module.prometheusClientProperty == null) {
+                                block(olderPrometheusClient(module.path, module.prometheusClientVersion));
+                                continue;
+                            }
+                            properties.put(module.prometheusClientProperty, PROMETHEUS_CLIENT_VERSION);
+                        }
                         // Spring Boot 2.2 and later import micrometer-bom in the version of that property, and every
                         // micrometer-bom since 1.9 manages the OTLP registry
                         otlpVersion = module.importsMicrometerBom ? null : MICROMETER_VERSION;
                     } else if (module.declaresMicrometerCoreVersion) {
                         micrometerCoreRaises.add(module.path);
                         otlpVersion = MICROMETER_VERSION;
-                    } else if (!module.micrometerCoreManaged && (!swaps || !module.otherDependenciesBringMicrometerCore)) {
-                        // The OTLP registry brings Micrometer in its own version
+                    } else if (!module.micrometerCoreManaged && !module.otherDependenciesBringMicrometerCore) {
+                        // The OTLP registry brings Micrometer in its own version, nearer than any other dependency
                         otlpVersion = MICROMETER_VERSION;
                     } else {
                         block("`" + module.path + "` resolves Micrometer " + micrometer + ", and has neither a `" +
@@ -588,6 +1010,12 @@ final class NewRelicRepository {
                 changes.put(module.path, new Change(highest == null ? MICROMETER_VERSION : highest,
                         module.requestsNewRelic && !managedByItselfOrAncestor(module, modules)));
             }
+        }
+
+        private static String olderPrometheusClient(Path build, String version) {
+            return "`" + build + "` resolves the Prometheus client " + version + ", older than the " +
+                   PROMETHEUS_CLIENT_VERSION + " that Micrometer " + MICROMETER_VERSION + "'s Prometheus registry needs, " +
+                   "and has no property of Spring Boot's to raise it with";
         }
 
         private static boolean managedByItselfOrAncestor(MavenModule module, Map<Path, MavenModule> modules) {
@@ -681,6 +1109,13 @@ final class NewRelicRepository {
                 changes.put(build.path, new Change(raise ? MICROMETER_VERSION : micrometer, false));
             }
 
+            GradleBuild pinning = null;
+            for (GradleBuild build : builds) {
+                if (build.pinsVersions && pinning == null) {
+                    pinning = build;
+                }
+            }
+
             // Every project that gets the registry, by declaring it or from another project, moves to a Micrometer
             // the OTLP registry works with
             for (GradleBuild build : builds) {
@@ -688,10 +1123,50 @@ final class NewRelicRepository {
                     !needsNewerMicrometer(build.micrometerVersion)) {
                     continue;
                 }
+                if (pinning != null) {
+                    block("`" + pinning.path + "` pins versions with `enforcedPlatform`, `strictly` or `force`, " +
+                          "which can keep Micrometer at " + build.micrometerVersion);
+                    continue;
+                }
+                boolean throughProperty = !build.declaresMicrometerCoreVersion && build.appliesDependencyManagement;
+                String lagging = build.laggingMicrometerArtifact(throughProperty);
+                if (lagging != null) {
+                    block("`" + build.path + "` resolves " + lagging + ", which would stay behind Micrometer " +
+                          MICROMETER_VERSION);
+                    continue;
+                }
                 if (build.declaresMicrometerCoreVersion) {
                     micrometerCoreRaises.add(build.path);
-                } else if (build.appliesDependencyManagement) {
-                    gradlePropertiesDirectories.add(rootDirectory(build.path, repository.settingsDirectories));
+                } else if (throughProperty) {
+                    Map<String, String> properties = gradleProperties.computeIfAbsent(
+                            rootDirectory(build.path, repository.settingsDirectories), d -> new TreeMap<>());
+                    // An extra property in the build file, or in one of a project above it, wins over gradle.properties
+                    boolean extra = false;
+                    for (GradleBuild setting : builds) {
+                        if (setting.reaches(build.project) && setting.setsMicrometerVersionExtra) {
+                            extra = true;
+                            if (setting.setsMicrometerVersionExtraToExpression) {
+                                block("`" + setting.path + "` sets `" + MICROMETER_VERSION_PROPERTY +
+                                      "` to something the migration can't change");
+                            }
+                            micrometerVersionExtraRaises.add(setting.path);
+                        }
+                    }
+                    if (!extra) {
+                        properties.put(MICROMETER_VERSION_PROPERTY, MICROMETER_VERSION);
+                    }
+                    if (build.prometheusClientVersion != null &&
+                        isOlder(build.prometheusClientVersion, PROMETHEUS_CLIENT_VERSION)) {
+                        String property = build.prometheusClientProperty();
+                        if (property == null) {
+                            block(olderPrometheusClient(build.path, build.prometheusClientVersion));
+                            continue;
+                        }
+                        properties.put(property, PROMETHEUS_CLIENT_VERSION);
+                    }
+                    if (properties.isEmpty()) {
+                        gradleProperties.remove(rootDirectory(build.path, repository.settingsDirectories));
+                    }
                 }
             }
         }

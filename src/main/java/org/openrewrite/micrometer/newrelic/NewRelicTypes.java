@@ -98,6 +98,19 @@ final class NewRelicTypes {
     }
 
     /**
+     * The OTLP registry's type that replaces one of the New Relic registry's types named in a string, such as in
+     * {@code @ConditionalOnClass(name = ...)}, or {@code null} for any other string.
+     */
+    static @Nullable String otlpTypeNamed(String name) {
+        if (REGISTRY.equals(name) || LEGACY_REGISTRY.equals(name)) {
+            return OTLP_METER_REGISTRY;
+        } else if (REGISTRY_CONFIG.equals(name) || LEGACY_REGISTRY_CONFIG.equals(name)) {
+            return OTLP_CONFIG;
+        }
+        return null;
+    }
+
+    /**
      * New Relic's OTLP endpoint for the region of a Metric API URI, or {@code null} when the URI isn't one of New
      * Relic's Metric API endpoints.
      */

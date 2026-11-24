@@ -17,11 +17,12 @@ package org.openrewrite.micrometer.newrelic;
 
 import org.jspecify.annotations.Nullable;
 import org.openrewrite.Cursor;
+import org.openrewrite.SourceFile;
+import org.openrewrite.java.JavaIsoVisitor;
 import org.openrewrite.java.tree.*;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
+import java.util.*;
+import java.util.function.Predicate;
 
 import static org.openrewrite.micrometer.newrelic.NewRelicTypes.*;
 
@@ -164,6 +165,93 @@ final class RegistryBuilderChain {
 
     private static RegistryBuilderChain unsupported(J.MethodInvocation build, String reason) {
         return new RegistryBuilderChain(build, null, Collections.emptyList(), reason);
+    }
+
+    /**
+     * Types a {@code @Bean} method may declare for the registry it returns, which the migration narrows to
+     * {@code OtlpMeterRegistry} so that Spring Boot 3 sees a bean of that type and sets up no OTLP registry of its own.
+     */
+    static final Set<String> NARROWABLE_REGISTRY_TYPES = new HashSet<>(Arrays.asList(
+            "io.micrometer.core.instrument.MeterRegistry", "io.micrometer.core.instrument.push.PushMeterRegistry"));
+
+    /**
+     * Whether the chain at a cursor builds what a {@code @Bean} method returns.
+     */
+    static boolean isReturnedFromBean(Cursor cursor) {
+        for (Cursor c = cursor.getParentTreeCursor(); !c.isRoot(); c = c.getParentTreeCursor()) {
+            Object value = c.getValue();
+            if (value instanceof J.MethodDeclaration) {
+                J.MethodDeclaration method = (J.MethodDeclaration) value;
+                return isBean(method) && returnsOnly(method, NewRelicTypes::isRegistry);
+            }
+            if (value instanceof J.Lambda || value instanceof J.ClassDeclaration || value instanceof J.NewClass ||
+                value instanceof SourceFile) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    static boolean isBean(J.MethodDeclaration method) {
+        for (J.Annotation annotation : method.getLeadingAnnotations()) {
+            if (TypeUtils.isOfClassType(annotation.getType(), "org.springframework.context.annotation.Bean")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether a method declares the registry's type, or one {@link #NARROWABLE_REGISTRY_TYPES} names, and each of its
+     * return statements returns a registry.
+     */
+    static boolean returnsOnly(J.MethodDeclaration method, Predicate<@Nullable JavaType> isRegistry) {
+        TypeTree returnType = method.getReturnTypeExpression();
+        if (returnType == null || method.getBody() == null) {
+            return false;
+        }
+        JavaType.FullyQualified type = TypeUtils.asFullyQualified(returnType.getType());
+        if (!isRegistry.test(returnType.getType()) &&
+            (type == null || !NARROWABLE_REGISTRY_TYPES.contains(type.getFullyQualifiedName()))) {
+            return false;
+        }
+        List<J.Return> returns = returns(method);
+        for (J.Return aReturn : returns) {
+            if (aReturn.getExpression() == null || !isRegistry.test(aReturn.getExpression().getType())) {
+                return false;
+            }
+        }
+        return !returns.isEmpty();
+    }
+
+    /**
+     * The return statements of a method's own body, without those of the lambdas and classes in it.
+     */
+    static List<J.Return> returns(J.MethodDeclaration method) {
+        List<J.Return> returns = new ArrayList<>();
+        new JavaIsoVisitor<List<J.Return>>() {
+            @Override
+            public J.Return visitReturn(J.Return aReturn, List<J.Return> r) {
+                r.add(aReturn);
+                return aReturn;
+            }
+
+            @Override
+            public J.Lambda visitLambda(J.Lambda lambda, List<J.Return> r) {
+                return lambda;
+            }
+
+            @Override
+            public J.NewClass visitNewClass(J.NewClass newClass, List<J.Return> r) {
+                return newClass;
+            }
+
+            @Override
+            public J.ClassDeclaration visitClassDeclaration(J.ClassDeclaration classDecl, List<J.Return> r) {
+                return classDecl;
+            }
+        }.visit(method.getBody(), returns);
+        return returns;
     }
 
     static @Nullable Expression unwrap(@Nullable Expression e) {
