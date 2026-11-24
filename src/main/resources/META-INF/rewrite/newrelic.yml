@@ -28,8 +28,8 @@ description: >-
   where the Prometheus registry needs a newer one. A repository with a use it can't migrate faithfully, such as a custom
   `HttpSender`, Kotlin code, or a registry Spring Boot 3 wouldn't see as a bean, or whose builds get the registry from
   somewhere it can't change, such as a version catalog or a parent outside the repository, is left as it is, with the
-  uses of the registry marked. New
-  Relic's OTLP endpoint takes a license key, so a configuration that used an Insert API key needs a license key instead.
+  uses of the registry marked. New Relic's OTLP endpoint takes a license key, so a configuration that used an Insert API
+  key needs a license key instead.
 tags:
   - micrometer
   - newrelic
