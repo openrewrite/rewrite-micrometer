@@ -344,10 +344,12 @@ public class MigrateNewRelicRegistryDependency extends ScanningRecipe<MigrateNew
                 return d;
             }
             // Updating the model also gives the pom's modules the new properties when they're resolved again, even
-            // where the pom itself can't be, which only leaves a warning in it and the model as it was
+            // where the pom itself can't be. Where the pom or its dependencies can't be resolved here, such as a
+            // sibling module no repository has, the update only adds a warning, which stays out of the pom.
             Xml.Document updated = (Xml.Document) new UpdateMavenModel<ExecutionContext>().visitNonNull(d, ctx);
-            return updated.getMarkers().findFirst(MavenResolutionResult.class).orElse(null) ==
-                   d.getMarkers().findFirst(MavenResolutionResult.class).orElse(null) ? d : updated;
+            MavenResolutionResult model = updated.getMarkers().findFirst(MavenResolutionResult.class).orElse(null);
+            return model == null || model == d.getMarkers().findFirst(MavenResolutionResult.class).orElse(null) ?
+                    d : d.withMarkers(d.getMarkers().setByType(model));
         }
 
         @Override
