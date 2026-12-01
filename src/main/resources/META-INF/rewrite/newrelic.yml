@@ -1,0 +1,39 @@
+#
+# Copyright 2026 the original author or authors.
+# <p>
+# Licensed under the Moderne Source Available License (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+# <p>
+# https://docs.moderne.io/licensing/moderne-source-available-license
+# <p>
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+---
+type: specs.openrewrite.org/v1beta/recipe
+name: org.openrewrite.micrometer.newrelic.MigrateNewRelicRegistryToOtlp
+displayName: Migrate from the New Relic Micrometer registry to the OTLP registry
+description: >-
+  New Relic archived its Micrometer registry, `com.newrelic.telemetry:micrometer-registry-new-relic`, and recommends sending
+  Micrometer metrics to its OTLP endpoint instead. This recipe moves the code that builds the registry to Micrometer's own
+  OTLP registry, `io.micrometer:micrometer-registry-otlp`, configured for New Relic's OTLP endpoint with the same API key,
+  service name, step and common attributes, and delta temporality as the New Relic registry used. It swaps the dependency
+  in the Micrometer version the project resolves, and raises Micrometer to 1.12 where it is older than 1.11, the first
+  version whose `OtlpConfig` can send New Relic's `api-key` header, along with the Prometheus client Spring Boot 2 manages
+  where the Prometheus registry needs a newer one. A repository with a use it can't migrate faithfully, such as a custom
+  `HttpSender`, Kotlin code, or a registry Spring Boot 3 wouldn't see as a bean, or whose builds get the registry from
+  somewhere it can't change, such as a version catalog or a parent outside the repository, is left as it is, with the
+  uses of the registry marked. New Relic's OTLP endpoint takes a license key, so a configuration that used an Insert API
+  key needs a license key instead.
+tags:
+  - micrometer
+  - newrelic
+  - opentelemetry
+recipeList:
+  - org.openrewrite.micrometer.newrelic.MigrateNewRelicRegistryCode
+  - org.openrewrite.micrometer.newrelic.MigrateNewRelicRegistryDependency
