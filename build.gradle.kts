@@ -13,10 +13,11 @@ recipeDependencies {
     parserClasspath("io.micrometer:micrometer-observation:1.11.3")
     parserClasspath("com.squareup.misk:misk-metrics:2023.09.27.194750-c3aa143")
     parserClasspath("org.jetbrains.kotlin:kotlin-stdlib:1.9.0")
+
+    testParserClasspath("io.prometheus:simpleclient:0.16.0")
 }
 
 val rewriteVersion = rewriteRecipe.rewriteVersion.get()
-val micrometerVersion = "1.12.+"
 dependencies {
     implementation(platform("org.openrewrite:rewrite-bom:$rewriteVersion"))
     implementation("org.openrewrite:rewrite-java")
@@ -30,7 +31,7 @@ dependencies {
         exclude("io.github.eisop","dataflow-errorprone")
     }
 
-    compileOnly("io.micrometer:micrometer-core:${micrometerVersion}")
+    compileOnly("io.micrometer:micrometer-core:latest.release")
     compileOnly("io.prometheus:simpleclient:latest.release")
 
     testImplementation("org.openrewrite:rewrite-java-21")
@@ -40,7 +41,7 @@ dependencies {
 
     testImplementation("org.openrewrite:rewrite-test")
 
-    testImplementation("io.micrometer:micrometer-registry-prometheus:${micrometerVersion}")
+    testImplementation("io.micrometer:micrometer-registry-prometheus-simpleclient:latest.release")
     testImplementation("com.google.guava:guava:latest.release")
 }
 
