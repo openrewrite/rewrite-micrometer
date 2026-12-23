@@ -351,7 +351,7 @@ class MicrometerPrometheusCompatabilityTest {
     }
 
     void assertThatPromAndMicrometerRegistriesAreTheSame(CollectorRegistry promRegistry,
-                                                         CollectorRegistry micrometerRegistry) {
+      CollectorRegistry micrometerRegistry) {
         // FIXME because of https://github.com/micrometer-metrics/micrometer/issues/2625, they
         // aren't actually the same because the _created gauge is missing from the micrometer registry
 //        try {
@@ -418,18 +418,18 @@ class MicrometerPrometheusCompatabilityTest {
     }
 
     @Nullable Double summaryQuantile(CollectorRegistry registry, String quantile,
-                                     String... keyValues) {
+      String... keyValues) {
         Sample sample = getSample(registry, "call_times",
           Tags.of(keyValues).and("quantile", quantile), null);
         return sample == null ? null : sample.value;
     }
 
     @Nullable Sample getSample(CollectorRegistry registry, String name, Tags labels,
-                               @Nullable String sampleName) {
+      @Nullable String sampleName) {
         Enumeration<Collector.MetricFamilySamples> mfs = registry.metricFamilySamples();
         Collector.MetricFamilySamples filteredSamples = list(mfs).stream()
           .filter(it -> Objects.equals(it.name, name) ||
-                        (it.type == Collector.Type.COUNTER && Objects.equals(it.name + "_total", name)))
+            (it.type == Collector.Type.COUNTER && Objects.equals(it.name + "_total", name)))
           .findFirst()
           .orElse(null);
 
@@ -440,9 +440,11 @@ class MicrometerPrometheusCompatabilityTest {
         String familySampleName;
         if (sampleName != null) {
             familySampleName = sampleName;
-        } else if (filteredSamples.type == Collector.Type.COUNTER && !name.endsWith("_total")) {
+        }
+        else if (filteredSamples.type == Collector.Type.COUNTER && !name.endsWith("_total")) {
             familySampleName = name + "_total";
-        } else {
+        }
+        else {
             familySampleName = name;
         }
 
@@ -455,8 +457,8 @@ class MicrometerPrometheusCompatabilityTest {
 
         return filteredSamples.samples.stream()
           .filter(it -> Objects.equals(it.name, familySampleName) &&
-                        Objects.equals(it.labelNames, labelNames) &&
-                        Objects.equals(it.labelValues, labelValues))
+            Objects.equals(it.labelNames, labelNames) &&
+            Objects.equals(it.labelValues, labelValues))
           .findFirst()
           .orElse(null);
     }

@@ -58,19 +58,19 @@ public class MigrateEmptyLabelMiskCounter extends Recipe {
                     if (method.getArguments().size() == 3 && method.getArguments().get(2) instanceof J.MethodInvocation) {
                         JavaType.Method arg2 = ((J.MethodInvocation) method.getArguments().get(2)).getMethodType();
                         emptyLabel = arg2 != null &&
-                                     TypeUtils.isOfClassType(arg2.getDeclaringType(), "kotlin.collections.CollectionsKt") &&
-                                     "listOf".equals(arg2.getName());
+                          TypeUtils.isOfClassType(arg2.getDeclaringType(), "kotlin.collections.CollectionsKt") &&
+                          "listOf".equals(arg2.getName());
                     }
                     if (!emptyLabel) {
                         return m;
                     }
                     m = expression(
-                            this, "micrometerCounter",
-                            (String name, String help) -> Counter.builder(name).description(help).register(io.micrometer.core.instrument.Metrics.globalRegistry)
+                      this, "micrometerCounter",
+                      (String name, String help) -> Counter.builder(name).description(help).register(io.micrometer.core.instrument.Metrics.globalRegistry)
                     ).build().apply(getCursor(),
-                            method.getCoordinates().replace(),
-                            method.getArguments().get(0),
-                            method.getArguments().get(1));
+                      method.getCoordinates().replace(),
+                      method.getArguments().get(0),
+                      method.getArguments().get(1));
 
                     maybeRemoveImport("misk.metrics.v2.Metrics");
                     maybeRemoveImport("kotlin.collections.CollectionsKt.listOf");

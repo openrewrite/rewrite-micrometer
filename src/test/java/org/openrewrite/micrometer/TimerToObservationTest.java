@@ -155,34 +155,34 @@ class TimerToObservationTest implements RewriteTest {
               //language=java
               java(
                 """
-              import io.micrometer.core.instrument.MeterRegistry;
-              import io.micrometer.core.instrument.Timer;
+                  import io.micrometer.core.instrument.MeterRegistry;
+                  import io.micrometer.core.instrument.Timer;
 
-              class Test {
-                  private MeterRegistry registry;
+                  class Test {
+                      private MeterRegistry registry;
 
-                  void test(Runnable arg) {
-                      Timer.builder("my.timer")
-                              .tag("key", "value")
-                              .register(registry)
-                              .record(arg);
+                      void test(Runnable arg) {
+                          Timer.builder("my.timer")
+                                  .tag("key", "value")
+                                  .register(registry)
+                                  .record(arg);
+                      }
                   }
-              }
-              """,
-            """
-              import io.micrometer.observation.Observation;
-              import io.micrometer.observation.ObservationRegistry;
+                  """,
+                """
+                  import io.micrometer.observation.Observation;
+                  import io.micrometer.observation.ObservationRegistry;
 
-              class Test {
-                  private ObservationRegistry registry;
+                  class Test {
+                      private ObservationRegistry registry;
 
-                  void test(Runnable arg) {
-                      Observation.createNotStarted("my.timer", registry)
-                              .highCardinalityKeyValue("key", "value")
-                              .observe(arg);
+                      void test(Runnable arg) {
+                          Observation.createNotStarted("my.timer", registry)
+                                  .highCardinalityKeyValue("key", "value")
+                                  .observe(arg);
+                      }
                   }
-              }
-              """
+                  """
               )
             );
         }
