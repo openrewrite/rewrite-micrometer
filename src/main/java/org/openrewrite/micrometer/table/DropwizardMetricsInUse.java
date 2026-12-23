@@ -26,7 +26,7 @@ public class DropwizardMetricsInUse extends DataTable<DropwizardMetricsInUse.Row
 
     public DropwizardMetricsInUse(Recipe recipe) {
         super(recipe, "Dropwizard metrics in use",
-                "These metrics should be converted to a more moderne metrics instrumentation library.");
+          "These metrics should be converted to a more moderne metrics instrumentation library.");
     }
 
     @Value
@@ -38,7 +38,7 @@ public class DropwizardMetricsInUse extends DataTable<DropwizardMetricsInUse.Row
         String metricType;
 
         @Column(displayName = "Metric code",
-                description = "The code of the metric as it is used in the source file.")
+          description = "The code of the metric as it is used in the source file.")
         String metricCode;
     }
 }

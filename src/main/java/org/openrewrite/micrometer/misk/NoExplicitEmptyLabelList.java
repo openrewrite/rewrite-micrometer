@@ -50,7 +50,7 @@ public class NoExplicitEmptyLabelList extends Recipe {
             public J.MethodInvocation visitMethodInvocation(J.MethodInvocation method, ExecutionContext ctx) {
                 J.MethodInvocation mi = super.visitMethodInvocation(method, ctx);
                 if (METRIC.matches(mi) && WITH_LABELS_THIRD.contains(mi.getSimpleName()) &&
-                    mi.getArguments().size() == 3 && LIST_OF.matches(mi.getArguments().get(2))) {
+                  mi.getArguments().size() == 3 && LIST_OF.matches(mi.getArguments().get(2))) {
                     return mi.withArguments(ListUtils.map(mi.getArguments(), (i, a) -> i == 2 ? null : a));
                 }
                 return mi;

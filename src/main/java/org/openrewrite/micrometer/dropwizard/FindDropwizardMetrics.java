@@ -45,9 +45,9 @@ public class FindDropwizardMetrics extends Recipe {
                 if (counter.matches(method) || gauge.matches(method)) {
                     String metricType = counter.matches(method) ? "Counter" : "Gauge";
                     metrics.insertRow(ctx, new DropwizardMetricsInUse.Row(
-                            getCursor().firstEnclosingOrThrow(J.CompilationUnit.class).getSourcePath().toString(),
-                            metricType,
-                            method.printTrimmed(getCursor().getParent())
+                      getCursor().firstEnclosingOrThrow(J.CompilationUnit.class).getSourcePath().toString(),
+                      metricType,
+                      method.printTrimmed(getCursor().getParent())
                     ));
                     return SearchResult.found(method, metricType);
                 }
