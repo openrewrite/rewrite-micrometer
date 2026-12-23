@@ -45,7 +45,7 @@ class FindDropwizardMetricsTest implements RewriteTest {
           java(
             """
               import com.codahale.metrics.MetricRegistry;
-              
+
               class Test {
                  void instrument(MetricRegistry registry) {
                      registry.counter("my.counter");
@@ -55,7 +55,7 @@ class FindDropwizardMetricsTest implements RewriteTest {
               """,
             """
               import com.codahale.metrics.MetricRegistry;
-              
+
               class Test {
                  void instrument(MetricRegistry registry) {
                      /*~~(Counter)~~>*/registry.counter("my.counter");
